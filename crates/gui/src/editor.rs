@@ -483,25 +483,13 @@ pub fn editor_ui(
                         }) {
                             *error_mark = None;
                         }
-                        let underline = error_mark
-                            .as_ref()
-                            .filter(|m| m.exact)
-                            .map(|m| m.range.clone());
                         let note = error_mark.as_ref().map(|m| error_note(m, catalog));
                         let mut error_line_y = None;
                         let mut layouter = |ui: &egui::Ui, buf: &dyn TextBuffer, _wrap: f32| {
                             let text = buf.as_str();
                             let key = {
                                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                                (
-                                    text,
-                                    dark,
-                                    matches,
-                                    current,
-                                    font_size.to_bits(),
-                                    &underline,
-                                )
-                                    .hash(&mut h);
+                                (text, dark, matches, current, font_size.to_bits()).hash(&mut h);
                                 h.finish()
                             };
                             if let Some((k, galley)) = layout_cache.as_ref()
@@ -509,10 +497,7 @@ pub fn editor_ui(
                             {
                                 return galley.clone();
                             }
-                            let mut job = highlight(text, dialect, matches, current, dark, &font);
-                            if let Some(r) = &underline {
-                                underline_range(&mut job, r, colors.bad);
-                            }
+                            let job = highlight(text, dialect, matches, current, dark, &font);
                             let galley = ui.fonts_mut(|f| f.layout_job(job));
                             *layout_cache = Some((key, galley.clone()));
                             galley
@@ -551,6 +536,19 @@ pub fn editor_ui(
                                 } else if let (Some(m), Some(note)) = (error_mark.as_ref(), &note) {
                                     let start = at(byte_to_char(text, m.range.start));
                                     error_line_y = Some(start.center().y);
+                                    if m.exact {
+                                        // Drawn here: egui's own underline runs a
+                                        // character past each end.
+                                        let stop = at(byte_to_char(text, m.range.end));
+                                        let y = start.bottom() - 1.0;
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(start.left(), y),
+                                                egui::pos2(stop.left(), y),
+                                            ],
+                                            egui::Stroke::new(1.5, colors.bad),
+                                        );
+                                    }
                                     let line_end = text[m.range.start..]
                                         .find('\n')
                                         .map_or(text.len(), |i| m.range.start + i);
@@ -743,15 +741,6 @@ fn completion_popup(ctx: &egui::Context, doc: &mut Document) {
 }
 
 /// The layout for highlighted SQL: token colours, plus backgrounds for find matches.
-/// Underline the text in `range` (where a statement failed).
-fn underline_range(job: &mut LayoutJob, range: &Range<usize>, color: egui::Color32) {
-    for s in &mut job.sections {
-        if s.byte_range.start.0 < range.end && s.byte_range.end.0 > range.start {
-            s.format.underline = egui::Stroke::new(1.5, color);
-        }
-    }
-}
-
 /// The error's message in a box beside its line.
 fn paint_note(ui: &egui::Ui, note: &str, x: f32, y: f32, colors: &crate::theme::Palette) {
     let painter = ui.painter();
