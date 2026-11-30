@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use datadrop_core::QueryOutput;
 use datadrop_core::complete::{self, Catalog, Completion, ItemKind};
+use datadrop_core::diagnose::{self, Missing, MissingKind};
 use datadrop_core::sql::{self, Dialect};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{FontId, Galley, TextBuffer};
@@ -74,6 +75,25 @@ pub struct Document {
     layout_cache: Option<(u64, Arc<Galley>)>,
     /// Where the cursor was last frame (char index), to scroll when it moves.
     last_cursor: Option<usize>,
+    /// Where the next run's SQL starts in the text (the selection, say).
+    pub run_from: usize,
+    /// The SQL the last run sent, and where it started in the text.
+    pub ran: Option<(usize, String)>,
+    /// Where the last run failed, while the text is unchanged.
+    pub error_mark: Option<ErrorMark>,
+}
+
+/// A failed statement's place in the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorMark {
+    /// Byte range in the text: the token at fault, or its line.
+    pub range: Range<usize>,
+    /// A token, not just a line.
+    pub exact: bool,
+    /// The database's message: its first line, without the code.
+    pub message: String,
+    /// The unknown table or column it's about, to suggest a near name.
+    pub missing: Option<Missing>,
 }
 
 impl Document {
@@ -108,6 +128,9 @@ impl Document {
             force_completion: false,
             layout_cache: None,
             last_cursor: None,
+            run_from: 0,
+            ran: None,
+            error_mark: None,
         }
     }
 
@@ -152,6 +175,47 @@ impl Document {
         Ok(())
     }
 
+    /// Mark where the last run failed, if the database said and the SQL that ran
+    /// is still where it was in the text.
+    pub fn mark_error(&mut self) {
+        self.error_mark = self.find_error();
+    }
+
+    fn find_error(&self) -> Option<ErrorMark> {
+        let e = self.output.as_ref()?.error.as_ref()?;
+        let span = e.span.as_ref()?;
+        let (origin, sql) = self.ran.as_ref()?;
+        if self.text.get(*origin..origin + sql.len()) != Some(sql.as_str())
+            || sql.get(e.start..e.start + e.sql.len()) != Some(e.sql.as_str())
+        {
+            return None;
+        }
+        let at = origin + e.start;
+        Some(ErrorMark {
+            range: at + span.range.start..at + span.range.end,
+            exact: span.exact,
+            message: short_message(&e.message, e.code.as_deref()),
+            missing: diagnose::missing(&e.message),
+        })
+    }
+
+    /// Select where the last run failed, and show it.
+    pub fn jump_to_error(&mut self) {
+        if let Some(m) = &self.error_mark {
+            self.select = Some(m.range.clone());
+            self.scroll_to = Some(m.range.start);
+            self.request_focus = true;
+        }
+    }
+
+    /// Line and column (from 1, in characters) of byte `b`.
+    pub fn line_col(&self, b: usize) -> (usize, usize) {
+        let before = &self.text[..b.min(self.text.len())];
+        let line = before.matches('\n').count() + 1;
+        let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        (line, col)
+    }
+
     pub fn session(&self) -> String {
         format!("tab-{}", self.id)
     }
@@ -171,6 +235,47 @@ impl Document {
         let state = egui::TextEdit::load_state(ctx, self.editor_id())?;
         let r = state.cursor.char_range()?.as_sorted_char_range();
         Some(char_to_byte(&self.text, r.start.0)..char_to_byte(&self.text, r.end.0))
+    }
+}
+
+/// The first line of a database's message, without the code it ends with.
+pub fn short_message(message: &str, code: Option<&str>) -> String {
+    let first = message.lines().next().unwrap_or("").trim();
+    match code {
+        Some(c) => first
+            .strip_suffix(&format!(" ({c})"))
+            .unwrap_or(first)
+            .to_owned(),
+        None => first.to_owned(),
+    }
+}
+
+/// A name in the catalog close to the unknown one: "did you mean …?".
+pub fn suggestion(missing: &Missing, catalog: &Catalog) -> Option<String> {
+    let name = missing.name.rsplit('.').next().unwrap_or(&missing.name);
+    match missing.kind {
+        MissingKind::Table => {
+            diagnose::did_you_mean(name, catalog.tables.iter().map(|t| t.name.as_str()))
+        }
+        MissingKind::Column => {
+            let mut columns: Vec<&str> = catalog
+                .tables
+                .iter()
+                .flat_map(|t| t.columns.iter().map(String::as_str))
+                .collect();
+            columns.sort_unstable();
+            columns.dedup();
+            diagnose::did_you_mean(name, columns)
+        }
+    }
+    .map(str::to_owned)
+}
+
+/// What the editor says beside the line that failed.
+pub fn error_note(mark: &ErrorMark, catalog: &Catalog) -> String {
+    match mark.missing.as_ref().and_then(|m| suggestion(m, catalog)) {
+        Some(s) => format!("{} — did you mean \"{s}\"?", mark.message),
+        None => mark.message.clone(),
     }
 }
 
@@ -347,30 +452,56 @@ pub fn editor_ui(
                             .collect::<Vec<_>>()
                             .join("\n");
                         let gutter_color = colors.faint;
-                        ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(gutter)
-                                        .font(font.clone())
-                                        .color(gutter_color),
-                                )
-                                .selectable(false)
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        });
+                        let gutter_rect = ui
+                            .vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(gutter)
+                                            .font(font.clone())
+                                            .color(gutter_color),
+                                    )
+                                    .selectable(false)
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            })
+                            .response
+                            .rect;
                         ui.add_space(14.0);
 
                         let Document {
                             text,
                             layout_cache,
                             last_cursor,
+                            error_mark,
                             ..
                         } = doc;
+                        // A mark that no longer fits the text is dropped.
+                        if error_mark.as_ref().is_some_and(|m| {
+                            m.range.end > text.len()
+                                || !text.is_char_boundary(m.range.start)
+                                || !text.is_char_boundary(m.range.end)
+                        }) {
+                            *error_mark = None;
+                        }
+                        let underline = error_mark
+                            .as_ref()
+                            .filter(|m| m.exact)
+                            .map(|m| m.range.clone());
+                        let note = error_mark.as_ref().map(|m| error_note(m, catalog));
+                        let mut error_line_y = None;
                         let mut layouter = |ui: &egui::Ui, buf: &dyn TextBuffer, _wrap: f32| {
                             let text = buf.as_str();
                             let key = {
                                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                                (text, dark, matches, current, font_size.to_bits()).hash(&mut h);
+                                (
+                                    text,
+                                    dark,
+                                    matches,
+                                    current,
+                                    font_size.to_bits(),
+                                    &underline,
+                                )
+                                    .hash(&mut h);
                                 h.finish()
                             };
                             if let Some((k, galley)) = layout_cache.as_ref()
@@ -378,7 +509,10 @@ pub fn editor_ui(
                             {
                                 return galley.clone();
                             }
-                            let job = highlight(text, dialect, matches, current, dark, &font);
+                            let mut job = highlight(text, dialect, matches, current, dark, &font);
+                            if let Some(r) = &underline {
+                                underline_range(&mut job, r, colors.bad);
+                            }
                             let galley = ui.fonts_mut(|f| f.layout_job(job));
                             *layout_cache = Some((key, galley.clone()));
                             galley
@@ -412,6 +546,23 @@ pub fn editor_ui(
                                         .pos_from_cursor(CCursor::new(ci))
                                         .translate(out.galley_pos.to_vec2())
                                 };
+                                if out.response.response.changed() {
+                                    *error_mark = None;
+                                } else if let (Some(m), Some(note)) = (error_mark.as_ref(), &note) {
+                                    let start = at(byte_to_char(text, m.range.start));
+                                    error_line_y = Some(start.center().y);
+                                    let line_end = text[m.range.start..]
+                                        .find('\n')
+                                        .map_or(text.len(), |i| m.range.start + i);
+                                    let end = at(byte_to_char(text, line_end));
+                                    paint_note(
+                                        ui,
+                                        note,
+                                        end.right() + 18.0,
+                                        start.center().y,
+                                        &colors,
+                                    );
+                                }
                                 if let Some(b) = scroll_to {
                                     let rect = at(byte_to_char(text, b)).expand(24.0);
                                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
@@ -436,6 +587,10 @@ pub fn editor_ui(
                             .inner;
                         if let Some((rect, align)) = keep_visible {
                             ui.scroll_to_rect(rect, align);
+                        }
+                        if let Some(y) = error_line_y {
+                            let at = egui::pos2(gutter_rect.left() - 5.0, y);
+                            ui.painter().circle_filled(at, 3.0, colors.bad);
                         }
                     });
                 });
@@ -588,6 +743,34 @@ fn completion_popup(ctx: &egui::Context, doc: &mut Document) {
 }
 
 /// The layout for highlighted SQL: token colours, plus backgrounds for find matches.
+/// Underline the text in `range` (where a statement failed).
+fn underline_range(job: &mut LayoutJob, range: &Range<usize>, color: egui::Color32) {
+    for s in &mut job.sections {
+        if s.byte_range.start.0 < range.end && s.byte_range.end.0 > range.start {
+            s.format.underline = egui::Stroke::new(1.5, color);
+        }
+    }
+}
+
+/// The error's message in a box beside its line.
+fn paint_note(ui: &egui::Ui, note: &str, x: f32, y: f32, colors: &crate::theme::Palette) {
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(note.to_owned(), FontId::proportional(12.0), colors.text);
+    let pad = egui::vec2(8.0, 3.0);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(x, y - galley.size().y / 2.0 - pad.y),
+        galley.size() + pad * 2.0,
+    );
+    painter.rect(
+        rect,
+        4.0,
+        colors.panel,
+        egui::Stroke::new(1.0, colors.bad),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, colors.text);
+}
+
 fn highlight(
     text: &str,
     dialect: Dialect,
@@ -676,6 +859,42 @@ mod tests {
         assert_eq!(char_to_byte(t, 2), 3);
         assert_eq!(char_to_byte(t, 99), t.len());
         assert_eq!(byte_to_char(t, 7), 3);
+    }
+
+    #[test]
+    fn error_notes() {
+        assert_eq!(
+            short_message(
+                "relation \"order\" does not exist (42P01)\nmore",
+                Some("42P01")
+            ),
+            "relation \"order\" does not exist"
+        );
+        assert_eq!(short_message("no such table: x", None), "no such table: x");
+        let catalog = Catalog {
+            tables: vec![datadrop_core::CatalogTable {
+                schema: "public".into(),
+                name: "orders".into(),
+                view: false,
+                columns: vec!["total".into(), "placed".into()],
+            }],
+            ..Catalog::default()
+        };
+        let mark = |message: &str| ErrorMark {
+            range: 0..1,
+            exact: true,
+            message: short_message(message, None),
+            missing: diagnose::missing(message),
+        };
+        assert_eq!(
+            error_note(&mark("relation \"order\" does not exist"), &catalog),
+            "relation \"order\" does not exist — did you mean \"orders\"?"
+        );
+        assert_eq!(
+            error_note(&mark("no such column: o.totl"), &catalog),
+            "no such column: o.totl — did you mean \"total\"?"
+        );
+        assert_eq!(error_note(&mark("syntax error"), &catalog), "syntax error");
     }
 
     #[test]

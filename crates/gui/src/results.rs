@@ -29,6 +29,8 @@ pub enum ResultsAction {
     ClearFilter,
     /// Sort by this column on the server (all the rows, not only those shown).
     Sort(usize, usize),
+    /// Show where the query failed in the editor.
+    JumpToError,
 }
 
 pub fn results_ui(
@@ -157,7 +159,10 @@ pub fn results_ui(
         });
         return action;
     };
-    error_box(ui, out);
+    let at = doc.error_mark.as_ref().map(|m| doc.line_col(m.range.start));
+    if error_box(ui, out, at) {
+        action = ResultsAction::JumpToError;
+    }
 
     if sets.len() > 1 {
         ui.add_space(2.0);
@@ -407,9 +412,11 @@ fn summary(ui: &mut egui::Ui, out: &QueryOutput) {
     }
 }
 
-/// The error a run stopped on (or that it was cancelled).
-fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
-    let Some(e) = &out.error else { return };
+/// The error a run stopped on (or that it was cancelled), and where it is in the
+/// editor (line and column), if that's known. True when Jump to line is clicked.
+fn error_box(ui: &mut egui::Ui, out: &QueryOutput, at: Option<(usize, usize)>) -> bool {
+    let Some(e) = &out.error else { return false };
+    let mut jump = false;
     let p = theme::colors(ui);
     let color = if out.cancelled { p.warn } else { p.bad };
     ui.add_space(6.0);
@@ -432,11 +439,23 @@ fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
                         .font(egui::FontId::new(13.0, theme::semibold()))
                         .color(p.text),
                 );
+                if let Some((line, _)) = at {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        jump = ui
+                            .button("Jump to line")
+                            .on_hover_text(format!("Select the error on line {line}"))
+                            .clicked();
+                    });
+                }
             });
             if !out.cancelled {
+                let place = match at {
+                    Some((line, col)) => format!(", line {line}, column {col}"),
+                    None => String::new(),
+                };
                 ui.label(
                     RichText::new(format!(
-                        "in statement {}: {}",
+                        "in statement {}{place}: {}",
                         e.index + 1,
                         one_line(&e.sql, 160)
                     ))
@@ -444,6 +463,7 @@ fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
                 );
             }
         });
+    jump
 }
 
 fn one_line(s: &str, max: usize) -> String {

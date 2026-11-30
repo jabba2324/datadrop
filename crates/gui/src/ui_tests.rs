@@ -1239,3 +1239,63 @@ fn a_file_dropped_on_the_form_says_what_it_found() {
     // Nothing is saved until the form is.
     assert!(h.state().profiles.is_empty());
 }
+
+#[test]
+fn a_failed_query_is_marked_in_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    run_tab(&mut h, "create table orders (id integer, total real)");
+    let text = "select 1;\nselect id, total\nfrom ordrs";
+    let out = run_tab(&mut h, text);
+    assert_eq!(out.error.as_ref().map(|e| e.index), Some(1));
+    h.run_steps(2);
+    let mark = h.state().docs[0]
+        .error_mark
+        .clone()
+        .expect("the error is marked");
+    assert_eq!(&text[mark.range.clone()], "ordrs");
+    assert!(mark.exact);
+    assert_eq!(mark.message, "no such table: ordrs");
+
+    // The results pane says where, and jumps there.
+    h.get_by_label_contains("line 3, column 6");
+    h.get_by_label("Jump to line").click();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    assert_eq!(
+        h.state().docs[0].cursor_range(&ctx),
+        Some(mark.range.clone())
+    );
+
+    // Typing clears it.
+    h.get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .type_text("x");
+    h.run_steps(2);
+    assert!(h.state().docs[0].error_mark.is_none());
+}
+
+#[test]
+fn an_error_in_a_selection_is_marked_where_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let text = "select 1;\nselect nope from (select 1 as id);";
+    h.state_mut().docs[0].text = text.into();
+    let start = text.find("select nope").unwrap();
+    h.state_mut().docs[0].select = Some(start..text.len());
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    h.state_mut().run(&ctx, false);
+    until(&mut h, "the query", |a| {
+        a.docs[0].output.is_some() && a.docs[0].running.is_none()
+    });
+    h.run_steps(1);
+    let mark = h.state().docs[0]
+        .error_mark
+        .clone()
+        .expect("the error is marked");
+    assert_eq!(&text[mark.range], "nope");
+}
