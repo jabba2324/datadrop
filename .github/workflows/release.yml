@@ -63,7 +63,7 @@ jobs:
           tar -czf "dist/${name}.tar.gz" "$name"
           ls -l dist
 
-      # Installers: .deb and .rpm, a .dmg with DataDrop.app, a setup .exe.
+      # Installers: .deb, .rpm and an AppImage, a .dmg with DataDrop.app, a setup .exe.
       - name: Linux packages
         if: runner.os == 'Linux'
         shell: bash
@@ -71,6 +71,7 @@ jobs:
           version="${GITHUB_REF_NAME}"; [[ "${GITHUB_REF}" == refs/tags/* ]] || version="v0.0.0-dev"
           sudo apt-get install -y -qq rpm >/dev/null
           packaging/linux/package.sh "$version" ${{ matrix.target }} dist
+          packaging/linux/appimage.sh "$version" ${{ matrix.target }} dist
 
       - name: macOS app
         if: runner.os == 'macOS'

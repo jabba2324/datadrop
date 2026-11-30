@@ -127,11 +127,14 @@ Download from the [releases page](https://github.com/jabba2324/datadrop/releases
   `datadrop-….x86_64.rpm` / `.aarch64.rpm` (Fedora, RHEL, openSUSE), with a desktop
   entry.
 
-  On other distributions, unpack `datadrop-…-unknown-linux-gnu.tar.gz` and run
-  `datadrop-gui` from it.
+  On any distribution, `DataDrop-…-x86_64.AppImage` / `-aarch64.AppImage` is the
+  desktop app in one file: make it executable (`chmod +x`) and run it. It needs
+  glibc 2.35 or newer (Ubuntu 22.04, Debian 12, current Fedora and Arch), but not
+  `libfuse2`. AppImageUpdate and Gear Lever can keep it up to date. Or unpack
+  `datadrop-…-unknown-linux-gnu.tar.gz` and run `datadrop-gui` from it.
 
-Every download has both the desktop app and the `datadrop` command line. On macOS the
-command line is inside the app; link it onto your PATH with
+Every download except the AppImage has both the desktop app and the `datadrop`
+command line. On macOS the command line is inside the app; link it onto your PATH with
 `ln -s /Applications/DataDrop.app/Contents/MacOS/datadrop /usr/local/bin/datadrop`.
 
 Each release has a `SHA256SUMS` file signed with
@@ -253,7 +256,8 @@ cargo deny --all-features check     # licences, advisories and sources
 ### Packaging, the icon and the designs
 
 - `packaging/` makes the installers: `macos/package.sh` (the `.app` and `.dmg`),
-  `windows/datadrop.iss` (Inno Setup) and `linux/package.sh` (`.deb` and `.rpm`). The
+  `windows/datadrop.iss` (Inno Setup), `linux/package.sh` (`.deb` and `.rpm`) and
+  `linux/appimage.sh` (the AppImage). The
   release workflow runs them when a `v*` tag is pushed.
 - `packaging/make-icon.py` draws the app icon with
   [photocraft-cli](https://github.com/storytold/photocraft) and writes every size.
