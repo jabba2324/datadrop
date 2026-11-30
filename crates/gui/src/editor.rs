@@ -20,11 +20,31 @@ use crate::backend::Task;
 use crate::theme;
 
 /// What the results pane shows.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResultView {
     #[default]
     Results,
+    /// The error in full, the server's notices, and what ran earlier.
+    Messages,
     Plan,
+}
+
+/// A statement that ran in a tab, for the Messages view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    /// On one line, shortened.
+    pub sql: String,
+    pub full_sql: String,
+    pub elapsed_ms: Option<u64>,
+    pub outcome: LogOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogOutcome {
+    Rows(usize),
+    Affected(u64),
+    Failed(String),
+    Cancelled,
 }
 
 /// One editor tab.
@@ -81,6 +101,8 @@ pub struct Document {
     pub ran: Option<(usize, String)>,
     /// Where the last run failed, while the text is unchanged.
     pub error_mark: Option<ErrorMark>,
+    /// The statements run in this tab, oldest first.
+    pub log: Vec<LogEntry>,
 }
 
 /// A failed statement's place in the editor.
@@ -131,6 +153,7 @@ impl Document {
             run_from: 0,
             ran: None,
             error_mark: None,
+            log: vec![],
         }
     }
 
@@ -197,6 +220,43 @@ impl Document {
             message: short_message(&e.message, e.code.as_deref()),
             missing: diagnose::missing(&e.message),
         })
+    }
+
+    /// Add the last run's statements to the tab's log.
+    pub fn log_run(&mut self) {
+        let Some(out) = &self.output else { return };
+        let entry = |sql: &str, elapsed_ms, outcome| {
+            let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            LogEntry {
+                sql: flat,
+                full_sql: sql.trim().to_owned(),
+                elapsed_ms,
+                outcome,
+            }
+        };
+        for r in &out.results {
+            let outcome = if r.returns_rows {
+                LogOutcome::Rows(r.rows.len())
+            } else {
+                LogOutcome::Affected(r.rows_affected)
+            };
+            self.log.push(entry(&r.sql, Some(r.elapsed_ms), outcome));
+        }
+        if let Some(e) = &out.error
+            && !e.sql.is_empty()
+        {
+            let outcome = if out.cancelled {
+                LogOutcome::Cancelled
+            } else {
+                LogOutcome::Failed(short_message(&e.message, e.code.as_deref()))
+            };
+            self.log.push(entry(&e.sql, None, outcome));
+        }
+        let over = self
+            .log
+            .len()
+            .saturating_sub(crate::messages_view::LOG_LIMIT);
+        self.log.drain(..over);
     }
 
     /// Select where the last run failed, and show it.

@@ -534,3 +534,24 @@ async fn errors_say_where() {
     assert_eq!(marked(script, &q), "nope_table");
     assert_eq!(q.error.unwrap().code.as_deref(), Some("208"));
 }
+
+#[tokio::test]
+async fn print_messages() {
+    let Some(db) = setup("dd_ms_print").await else {
+        return;
+    };
+    let q = run(
+        &db.client,
+        "test",
+        "PRINT 'hello';\nSELECT 1\nGO\nPRINT 'again'",
+        None,
+    )
+    .await;
+    assert!(q.error.is_none(), "{:?}", q.error);
+    let said: Vec<_> = q
+        .messages
+        .iter()
+        .map(|m| (m.statement, m.severity.as_str(), m.text.as_str()))
+        .collect();
+    assert_eq!(said, [(0, "INFO", "hello"), (1, "INFO", "again")]);
+}

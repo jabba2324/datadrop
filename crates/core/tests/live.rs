@@ -201,6 +201,37 @@ async fn sqlite_test_counts_tables() {
     );
 }
 
+/// PostgreSQL's notices come through `tracing`, so the test needs the layer.
+fn catch_notices() {
+    use tracing_subscriber::layer::SubscriberExt;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let s = tracing_subscriber::registry().with(datadrop_core::notices::layer());
+        tracing::subscriber::set_global_default(s).unwrap();
+    });
+}
+
+#[tokio::test]
+async fn postgres_notices() {
+    catch_notices();
+    let Some(db) = setup(Driver::Postgres, "dd_notices").await else {
+        return;
+    };
+    let q = ok(run(
+        &db.client,
+        "test",
+        "SELECT 1;\nDO $$ BEGIN RAISE NOTICE 'hello %', 7; RAISE WARNING 'careful'; END $$;\nSELECT 2",
+        None,
+    )
+    .await);
+    let said: Vec<_> = q
+        .messages
+        .iter()
+        .map(|m| (m.statement, m.severity.as_str(), m.text.as_str()))
+        .collect();
+    assert_eq!(said, [(1, "NOTICE", "hello 7"), (1, "WARNING", "careful")]);
+}
+
 both!(connects, |driver, schema| async move {
     let Some(db) = setup(driver, schema).await else {
         return;

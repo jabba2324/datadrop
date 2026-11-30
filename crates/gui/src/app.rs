@@ -1104,6 +1104,7 @@ impl App {
                 Ok(_) => QueryOutput::default(),
                 Err(e) => QueryOutput {
                     results: vec![],
+                    messages: vec![],
                     in_transaction: false,
                     cancelled: {
                         if let Some(t) = TrustPrompt::from_error(&e) {
@@ -1122,6 +1123,15 @@ impl App {
                 },
             });
             doc.mark_error();
+            doc.log_run();
+            // A run that failed before returning anything opens on its error.
+            if let Some(out) = &doc.output
+                && out.error.is_some()
+                && !out.cancelled
+                && !out.results.iter().any(|r| r.returns_rows)
+            {
+                doc.view = ResultView::Messages;
+            }
         }
         for p in changed_schema {
             self.schema_changed(&p);
