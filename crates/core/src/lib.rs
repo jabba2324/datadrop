@@ -10,6 +10,7 @@ pub mod client;
 pub mod command;
 pub mod complete;
 pub mod db;
+pub mod diagnose;
 pub mod diagram;
 pub mod diff;
 #[cfg(feature = "duckdb")]

@@ -648,6 +648,7 @@ impl Client {
             }
         }
         for (index, range) in statements.into_iter().enumerate() {
+            let start = range.start;
             let text = &sql[range];
             let live = guard.as_mut().expect("connected above");
             let interrupt = live.interrupter();
@@ -669,11 +670,13 @@ impl Client {
                 Some(Err(CoreError::Cancelled)) | None => {
                     stop_and_settle(&mut guard).await;
                     out.cancelled = true;
-                    out.error = Some(StatementError {
+                    out.error = Some(StatementError::new(
                         index,
-                        sql: text.to_owned(),
-                        message: CoreError::Cancelled.to_string(),
-                    });
+                        start,
+                        text,
+                        &CoreError::Cancelled,
+                        dialect,
+                    ));
                     break;
                 }
                 Some(r) => r,
@@ -691,11 +694,7 @@ impl Client {
                     if is_connection_lost(&e) {
                         guard.take();
                     }
-                    out.error = Some(StatementError {
-                        index,
-                        sql: text.to_owned(),
-                        message: e.to_string(),
-                    });
+                    out.error = Some(StatementError::new(index, start, text, &e, dialect));
                     break;
                 }
             }

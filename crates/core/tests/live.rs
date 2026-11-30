@@ -382,6 +382,30 @@ both!(scripts_stop_at_errors, |driver, schema| async move {
     assert_eq!(q.results[0].rows[0][0].as_deref(), Some("1"));
 });
 
+/// The text an error's span covers, in the whole script.
+fn marked(script: &str, q: &QueryOutput) -> String {
+    let e = q.error.as_ref().expect("an error");
+    let span = e.span.as_ref().unwrap_or_else(|| panic!("no span: {e:?}"));
+    script[e.start + span.range.start..e.start + span.range.end].to_owned()
+}
+
+both!(errors_say_where, |driver, schema| async move {
+    let Some(db) = setup(driver, schema).await else {
+        return;
+    };
+    let p = prefix(&db, schema);
+    let script = format!("SELECT 1;\nSELECT n\nFROM {p}nope_table");
+    let q = run(&db.client, "test", &script, None).await;
+    // PostgreSQL marks the qualified name.
+    assert_eq!(marked(&script, &q), format!("{p}nope_table"));
+    if driver != Driver::Sqlite {
+        assert!(q.error.unwrap().code.is_some());
+    }
+    let script = "SELECT 1;\nSELEC 2";
+    let q = run(&db.client, "test", script, None).await;
+    assert_eq!(marked(script, &q), "SELEC");
+});
+
 both!(sessions_keep_state, |driver, schema| async move {
     let Some(db) = setup(driver, schema).await else {
         return;

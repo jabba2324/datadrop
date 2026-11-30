@@ -748,19 +748,22 @@ impl App {
                 .warning("Choose a connection for this tab first.");
             return None;
         };
-        let sql = if whole {
-            Some(doc.text.clone())
+        let range = if whole {
+            Some(0..doc.text.len())
         } else if let Some(sel) = doc.selection(ctx) {
-            Some(doc.text[sel].to_owned())
+            Some(sel)
         } else {
             let cursor = doc.cursor_range(ctx).map_or(0, |r| r.start);
-            sql::statement_at(&doc.text, dialect, cursor).map(|r| doc.text[r].to_owned())
+            sql::statement_at(&doc.text, dialect, cursor)
         };
+        let run_from = range.as_ref().map_or(0, |r| r.start);
+        let sql = range.map(|r| doc.text[r].to_owned());
         let Some(sql) = sql.filter(|s| !sql::split_statements(s, dialect).is_empty()) else {
             self.toasts.info("There's no SQL to run here.");
             return None;
         };
         self.settings.last_profile = Some(profile.clone());
+        self.docs[i].run_from = run_from;
         Some((profile, sql))
     }
 
@@ -799,6 +802,9 @@ impl App {
     }
 
     fn run_sql(&mut self, i: usize, then: Then, profile: String, sql: String) {
+        let doc = &mut self.docs[i];
+        doc.ran = Some((doc.run_from, sql.clone()));
+        doc.error_mark = None;
         let session = Some(self.docs[i].session());
         let (command, view) = match then {
             Then::Run => (
@@ -1109,9 +1115,13 @@ impl App {
                         index: 0,
                         sql: String::new(),
                         message: e.to_string(),
+                        start: 0,
+                        code: None,
+                        span: None,
                     }),
                 },
             });
+            doc.mark_error();
         }
         for p in changed_schema {
             self.schema_changed(&p);
@@ -2163,6 +2173,7 @@ impl App {
             )
         };
         f.wrapped = wrapped.clone();
+        d.ran = None;
         let command = Command::Query {
             profile,
             sql: wrapped,
@@ -2307,6 +2318,7 @@ impl App {
     /// Run `sql` in tab `i` (to show a table again after saving, say).
     fn rerun(&mut self, i: usize, sql: String) {
         let doc = &mut self.docs[i];
+        doc.ran = None;
         let Some(profile) = doc.profile.clone() else {
             return;
         };
@@ -2415,6 +2427,7 @@ impl App {
 
     fn run_whole(&mut self, i: usize) {
         let doc = &mut self.docs[i];
+        doc.ran = Some((0, doc.text.clone()));
         let Some(profile) = doc.profile.clone() else {
             return;
         };
@@ -2817,6 +2830,7 @@ impl eframe::App for App {
                             ResultsAction::Filter(r) => self.filter_result(i, r, None),
                             ResultsAction::Sort(r, col) => self.filter_result(i, r, Some(col)),
                             ResultsAction::ClearFilter => self.clear_filter(i),
+                            ResultsAction::JumpToError => self.docs[i].jump_to_error(),
                             ResultsAction::None => {}
                         }
                     });
