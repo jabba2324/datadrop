@@ -456,6 +456,25 @@ impl Session {
         self.profile.driver.into()
     }
 
+    /// What the server said during the last request, besides its results, as
+    /// (severity, text). (SQL Server's `PRINT` and the like; PostgreSQL's notices
+    /// come through [`crate::notices`].)
+    pub fn take_messages(&mut self) -> Vec<(String, String)> {
+        #[cfg(feature = "sqlserver")]
+        if let Conn::Ms(c) = &mut self.conn {
+            return c
+                .client
+                .take_info_messages()
+                .into_iter()
+                .map(|m| {
+                    let severity = if m.class > 10 { "WARNING" } else { "INFO" };
+                    (severity.to_owned(), m.message)
+                })
+                .collect();
+        }
+        vec![]
+    }
+
     /// Run what `sql::batches` makes one request: every result it returns. (One,
     /// except for a SQL Server batch.)
     pub async fn run_batch(&mut self, sql: &str, max_rows: usize) -> Result<Vec<StatementResult>> {

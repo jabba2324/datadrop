@@ -458,13 +458,20 @@ impl ProfileFields {
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("DATADROP_LOG")
-                .unwrap_or_else(|_| "warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    {
+        use tracing_subscriber::prelude::*;
+        let filter = tracing_subscriber::EnvFilter::try_from_env("DATADROP_LOG")
+            .unwrap_or_else(|_| "warn".into());
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_filter(filter),
+            )
+            // PostgreSQL's notices, for the results.
+            .with(datadrop_core::notices::layer())
+            .init();
+    }
     let cli = Cli::parse();
     let json = cli.json || matches!(cli.command, Cmd::Exec { .. });
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -1059,6 +1066,10 @@ fn print_query(out: &mut impl Write, q: &QueryOutput, format: Format) -> Result<
             writeln!(out, "-- {}", render::one_line(&r.sql, 70))?;
         }
         print_result(out, r, format)?;
+    }
+    // Notices go to stderr, so they don't mix with the rows.
+    for m in &q.messages {
+        eprintln!("{}: {}", m.severity, m.text);
     }
     if let Some(e) = &q.error {
         if q.cancelled {

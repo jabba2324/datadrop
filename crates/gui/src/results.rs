@@ -1,5 +1,6 @@
 //! The results pane under the editor.
 
+use datadrop_core::edit::{self, SourceTable};
 use datadrop_core::sql::{self, Dialect};
 use datadrop_core::{QueryOutput, StatementResult};
 use egui::{Margin, RichText, Stroke};
@@ -29,6 +30,8 @@ pub enum ResultsAction {
     ClearFilter,
     /// Sort by this column on the server (all the rows, not only those shown).
     Sort(usize, usize),
+    /// Show where the query failed in the editor.
+    JumpToError,
 }
 
 pub fn results_ui(
@@ -74,20 +77,51 @@ pub fn results_ui(
         doc.shown_result = sets.len().saturating_sub(1);
     }
     let showing_plan = doc.view == ResultView::Plan && has_plan;
+    let showing_messages = doc.view == ResultView::Messages;
     let shown = sets.get(doc.shown_result).copied();
     let mut action = ResultsAction::None;
 
     // The views, what ran, and what to do with the result.
     ui.horizontal(|ui| {
-        // Switch between the last results and the last plan, when there are both.
-        if has_plan && doc.output.is_some() {
-            for (view, label) in [(ResultView::Results, "Results"), (ResultView::Plan, "Plan")] {
+        // Results, the messages, and the last plan (when there is one).
+        if doc.output.is_some() || has_plan {
+            let errors = crate::messages_view::error_count(doc);
+            let mut views = vec![
+                (ResultView::Results, "Results"),
+                (ResultView::Messages, "Messages"),
+            ];
+            if has_plan {
+                views.push((ResultView::Plan, "Plan"));
+            }
+            for (view, label) in views {
                 let on = doc.view == view;
-                let text = RichText::new(label).color(if on { p.text } else { p.muted });
+                let mut job = egui::text::LayoutJob::default();
+                RichText::new(label)
+                    .color(if on { p.text } else { p.muted })
+                    .append_to(
+                        &mut job,
+                        ui.style(),
+                        egui::FontSelection::Default,
+                        egui::Align::Center,
+                    );
+                if view == ResultView::Messages && errors > 0 {
+                    RichText::new(format!(
+                        "  {errors} error{}",
+                        if errors == 1 { "" } else { "s" }
+                    ))
+                    .size(11.0)
+                    .color(p.bad)
+                    .append_to(
+                        &mut job,
+                        ui.style(),
+                        egui::FontSelection::Default,
+                        egui::Align::Center,
+                    );
+                }
                 let b = if on {
-                    egui::Button::new(text).fill(p.hover).stroke(Stroke::NONE)
+                    egui::Button::new(job).fill(p.hover).stroke(Stroke::NONE)
                 } else {
-                    egui::Button::new(text).frame_when_inactive(false)
+                    egui::Button::new(job).frame_when_inactive(false)
                 };
                 if ui.add(b).clicked() {
                     doc.view = view;
@@ -95,11 +129,17 @@ pub fn results_ui(
             }
             ui.add_space(6.0);
         }
-        if !showing_plan && let Some(out) = &doc.output {
+        if !showing_plan
+            && !showing_messages
+            && let Some(out) = &doc.output
+        {
             summary(ui, out);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !showing_plan && let (Some(out), Some(i)) = (&doc.output, shown) {
+            if !showing_plan
+                && !showing_messages
+                && let (Some(out), Some(i)) = (&doc.output, shown)
+            {
                 if doc.exporting.is_some() {
                     ui.label(RichText::new("Exporting…").color(p.muted));
                     ui.spinner();
@@ -138,6 +178,18 @@ pub fn results_ui(
         }
         return action;
     }
+    if showing_messages {
+        let statements = doc
+            .ran
+            .as_ref()
+            .map(|(_, sql)| sql::batches(sql, dialect).len());
+        if crate::messages_view::messages_ui(ui, doc, statements)
+            == crate::messages_view::MessagesAction::JumpToError
+        {
+            action = ResultsAction::JumpToError;
+        }
+        return action;
+    }
     let Some(out) = &doc.output else {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
@@ -157,7 +209,10 @@ pub fn results_ui(
         });
         return action;
     };
-    error_box(ui, out);
+    let at = doc.error_mark.as_ref().map(|m| doc.line_col(m.range.start));
+    if error_box(ui, out, at) {
+        action = ResultsAction::JumpToError;
+    }
 
     if sets.len() > 1 {
         ui.add_space(2.0);
@@ -300,12 +355,45 @@ pub fn results_ui(
             .filter(|f| f.wrapped == r.sql)
             .and_then(|f| f.order.clone());
         let sort_on_server = r.truncated || server_order.is_some();
-        if let Some(col) = table(ui, r, doc.id, &mut doc.grid, server_order.as_ref()) {
+        let filtered = doc.filter.as_ref().is_some_and(|f| f.wrapped == r.sql);
+        // The query as written, before any filter wrapped it.
+        let base = doc
+            .filter
+            .as_ref()
+            .filter(|_| filtered)
+            .map_or(r.sql.as_str(), |f| f.base.as_str());
+        let source = match &doc.grid.editability {
+            Editability::Editable { source, .. } => Some(source.clone()),
+            _ => edit::source_table(base, dialect),
+        };
+        let grid_ctx = GridContext {
+            dialect,
+            can_filter: filtered || sql::is_query(&r.sql, dialect),
+            source,
+        };
+        let out = table(
+            ui,
+            r,
+            doc.id,
+            &mut doc.grid,
+            server_order.as_ref(),
+            &grid_ctx,
+        );
+        if let Some(col) = out.sort {
             if sort_on_server {
                 action = ResultsAction::Sort(i, col);
             } else {
                 doc.grid.cycle_sort(col);
             }
+        }
+        if let Some(cond) = out.filter {
+            let f = doc.filter.get_or_insert_with(Default::default);
+            f.text = if filtered && !f.applied.is_empty() {
+                format!("({}) AND {cond}", f.applied)
+            } else {
+                cond
+            };
+            action = ResultsAction::Filter(i);
         }
     }
     action
@@ -407,9 +495,11 @@ fn summary(ui: &mut egui::Ui, out: &QueryOutput) {
     }
 }
 
-/// The error a run stopped on (or that it was cancelled).
-fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
-    let Some(e) = &out.error else { return };
+/// The error a run stopped on (or that it was cancelled), and where it is in the
+/// editor (line and column), if that's known. True when Jump to line is clicked.
+fn error_box(ui: &mut egui::Ui, out: &QueryOutput, at: Option<(usize, usize)>) -> bool {
+    let Some(e) = &out.error else { return false };
+    let mut jump = false;
     let p = theme::colors(ui);
     let color = if out.cancelled { p.warn } else { p.bad };
     ui.add_space(6.0);
@@ -432,11 +522,23 @@ fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
                         .font(egui::FontId::new(13.0, theme::semibold()))
                         .color(p.text),
                 );
+                if let Some((line, _)) = at {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        jump = ui
+                            .button("Jump to line")
+                            .on_hover_text(format!("Select the error on line {line}"))
+                            .clicked();
+                    });
+                }
             });
             if !out.cancelled {
+                let place = match at {
+                    Some((line, col)) => format!(", line {line}, column {col}"),
+                    None => String::new(),
+                };
                 ui.label(
                     RichText::new(format!(
-                        "in statement {}: {}",
+                        "in statement {}{place}: {}",
                         e.index + 1,
                         one_line(&e.sql, 160)
                     ))
@@ -444,6 +546,7 @@ fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
                 );
             }
         });
+    jump
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -463,16 +566,84 @@ fn shorten(s: &str, max: usize) -> (String, bool) {
     (out, true)
 }
 
-/// The grid. Returns the column whose header was clicked.
+/// What the grid's menus need to know about the result.
+struct GridContext {
+    dialect: Dialect,
+    /// The query can run again with a WHERE filter.
+    can_filter: bool,
+    /// The one table it reads, for Copy as INSERT.
+    source: Option<SourceTable>,
+}
+
+/// What happened in the grid.
+#[derive(Default)]
+struct TableOut {
+    /// The column whose header was clicked.
+    sort: Option<usize>,
+    /// A condition to filter on, from a cell's menu.
+    filter: Option<String>,
+}
+
+/// A row's values with any edits made to it.
+fn row_values(r: &StatementResult, grid: &GridEdit, i: usize) -> Vec<Option<String>> {
+    let n = r.rows.len();
+    (0..r.columns.len())
+        .map(|k| {
+            if i >= n {
+                grid.edits
+                    .inserted
+                    .get(i - n)
+                    .and_then(|m| m.get(&k).cloned())
+                    .flatten()
+            } else {
+                grid.edits
+                    .cells
+                    .get(&(i, k))
+                    .cloned()
+                    .unwrap_or_else(|| r.rows[i][k].clone())
+            }
+        })
+        .collect()
+}
+
+/// A CSV field: quoted when it has to be; NULL is empty.
+fn csv_field(v: &Option<String>) -> String {
+    match v {
+        None => String::new(),
+        Some(s) if s.contains([',', '"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') => {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        }
+        Some(s) => s.clone(),
+    }
+}
+
+/// Rows as CSV, with a header line.
+pub fn csv(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
+    let mut out = columns
+        .iter()
+        .map(|c| csv_field(&Some(c.clone())))
+        .collect::<Vec<_>>()
+        .join(",");
+    out.push_str("\r\n");
+    for row in rows {
+        out.push_str(&row.iter().map(csv_field).collect::<Vec<_>>().join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// The grid.
 fn table(
     ui: &mut egui::Ui,
     r: &StatementResult,
     doc_id: u64,
     grid: &mut GridEdit,
     server_order: Option<&(String, bool)>,
-) -> Option<usize> {
+    cx: &GridContext,
+) -> TableOut {
+    let mut result = TableOut::default();
     if r.columns.is_empty() {
-        return None;
+        return result;
     }
     let mut clicked = None;
     // Display position to row of the result.
@@ -533,6 +704,24 @@ fn table(
     let mut revert: Option<(usize, usize)> = None;
     let mut commit = false;
     let mut cancel = false;
+    // A row number clicked: its display position, its row, and the modifiers held.
+    let mut pick: Option<(usize, usize, egui::Modifiers)> = None;
+    let mut filter: Option<String> = None;
+    let selected_bg = theme::alpha(p.accent, 0x30);
+    let column_names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
+    // The rows a menu acts on: the picked ones if the row is one of them,
+    // otherwise only that row. In display order.
+    let rows_for = |grid: &GridEdit, i: usize| -> Vec<usize> {
+        if grid.selected.len() > 1 && grid.selected.contains(&i) {
+            order
+                .iter()
+                .copied()
+                .filter(|k| grid.selected.contains(k))
+                .collect()
+        } else {
+            vec![i]
+        }
+    };
 
     egui::Frame::new()
         .fill(p.bg)
@@ -607,11 +796,14 @@ fn table(
                             let is_new = i >= n;
                             let deleted = grid.edits.deleted.contains(&i);
                             let original = r.rows.get(i);
+                            let picked = grid.selected.contains(&i);
                             row.col(|ui| {
                                 if deleted {
                                     ui.painter().rect_filled(ui.max_rect(), 0.0, deleted_bg);
                                 } else if is_new {
                                     ui.painter().rect_filled(ui.max_rect(), 0.0, new_bg);
+                                } else if picked {
+                                    ui.painter().rect_filled(ui.max_rect(), 0.0, selected_bg);
                                 }
                                 let label = if is_new {
                                     "new".to_owned()
@@ -624,6 +816,13 @@ fn table(
                                     )
                                     .sense(egui::Sense::click()),
                                 );
+                                let resp = resp.on_hover_text(
+                                    "Click to pick the row; Shift-click for a range, \
+                                     Ctrl-click (⌘ on a Mac) to add or remove one",
+                                );
+                                if !is_new && resp.clicked() {
+                                    pick = Some((shown, i, ui.input(|inp| inp.modifiers)));
+                                }
                                 if editable && !is_new {
                                     resp.context_menu(|ui| {
                                         let text = if deleted {
@@ -652,6 +851,8 @@ fn table(
                                         ui.painter().rect_filled(ui.max_rect(), 0.0, changed_bg);
                                     } else if is_new {
                                         ui.painter().rect_filled(ui.max_rect(), 0.0, new_bg);
+                                    } else if picked {
+                                        ui.painter().rect_filled(ui.max_rect(), 0.0, selected_bg);
                                     }
 
                                     // The cell being typed in.
@@ -703,22 +904,8 @@ fn table(
                                         let current = value.cloned().flatten().unwrap_or_default();
                                         start_edit = Some((i, c, current));
                                     }
-                                    let values: Vec<Option<String>> = (0..r.columns.len())
-                                        .map(|k| {
-                                            if is_new {
-                                                grid.edits.inserted[i - n]
-                                                    .get(&k)
-                                                    .cloned()
-                                                    .flatten()
-                                            } else {
-                                                grid.edits
-                                                    .cells
-                                                    .get(&(i, k))
-                                                    .cloned()
-                                                    .unwrap_or_else(|| r.rows[i][k].clone())
-                                            }
-                                        })
-                                        .collect();
+                                    let values = row_values(r, grid, i);
+                                    let rows = rows_for(grid, i);
                                     resp.context_menu(|ui| {
                                         if editable && !deleted {
                                             if ui.button("Edit the value").clicked() {
@@ -752,6 +939,41 @@ fn table(
                                         if ui.button("Copy row").clicked() {
                                             ui.ctx().copy_text(tsv_row(&values));
                                         }
+                                        let some = if rows.len() > 1 {
+                                            format!("{} rows", rows.len())
+                                        } else {
+                                            "row".to_owned()
+                                        };
+                                        let insert = ui.add_enabled(
+                                            cx.source.is_some(),
+                                            egui::Button::new(format!("Copy {some} as INSERT")),
+                                        );
+                                        let insert = insert.on_disabled_hover_text(
+                                            "The result isn't from a single table",
+                                        );
+                                        if insert.clicked()
+                                            && let Some(t) = &cx.source
+                                        {
+                                            let sql: Vec<String> = rows
+                                                .iter()
+                                                .map(|&k| {
+                                                    edit::insert(
+                                                        cx.dialect,
+                                                        t,
+                                                        &column_names,
+                                                        &row_values(r, grid, k),
+                                                    )
+                                                })
+                                                .collect();
+                                            ui.ctx().copy_text(sql.join("\n"));
+                                        }
+                                        if ui.button(format!("Copy {some} as CSV")).clicked() {
+                                            let values: Vec<_> = rows
+                                                .iter()
+                                                .map(|&k| row_values(r, grid, k))
+                                                .collect();
+                                            ui.ctx().copy_text(csv(&column_names, &values));
+                                        }
                                         if ui.button("Copy all rows (with headers)").clicked() {
                                             ui.ctx().copy_text(tsv_all(r));
                                         }
@@ -763,6 +985,31 @@ fn table(
                                             .clicked()
                                         {
                                             ui.ctx().copy_text(r.columns[c].name.clone());
+                                        }
+                                        if cx.can_filter && !is_new {
+                                            ui.separator();
+                                            let v = value.cloned().flatten();
+                                            for equal in [true, false] {
+                                                let cond = edit::condition(
+                                                    cx.dialect,
+                                                    &r.columns[c].name,
+                                                    v.as_deref(),
+                                                    numeric[c],
+                                                    equal,
+                                                );
+                                                if ui
+                                                    .button(format!(
+                                                        "Filter: {}",
+                                                        shorten(&cond, 48).0
+                                                    ))
+                                                    .on_hover_text(
+                                                        "Run the query again with only these rows",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    filter = Some(cond);
+                                                }
+                                            }
                                         }
                                     });
                                 });
@@ -803,7 +1050,34 @@ fn table(
     {
         grid.edits.deleted.insert(row);
     }
-    clicked
+    if let Some((shown, i, m)) = pick {
+        match grid.anchor.filter(|_| m.shift) {
+            Some(a) => {
+                let (lo, hi) = (a.min(shown), a.max(shown));
+                grid.selected = order[lo..=hi.min(order.len() - 1)]
+                    .iter()
+                    .copied()
+                    .collect();
+            }
+            None if m.command => {
+                if !grid.selected.remove(&i) {
+                    grid.selected.insert(i);
+                }
+                grid.anchor = Some(shown);
+            }
+            None => {
+                let only = grid.selected.len() == 1 && grid.selected.contains(&i);
+                grid.selected.clear();
+                if !only {
+                    grid.selected.insert(i);
+                }
+                grid.anchor = Some(shown);
+            }
+        }
+    }
+    result.sort = clicked;
+    result.filter = filter;
+    result
 }
 
 /// Whether the database said what a column holds (SQLite expressions have no type).

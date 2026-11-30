@@ -13,6 +13,7 @@ mod grid_edit;
 mod history_view;
 mod import_dialog;
 mod kit;
+mod messages_view;
 mod native_menu;
 mod palette;
 mod params_dialog;
@@ -27,13 +28,20 @@ mod ui_tests;
 mod welcome;
 
 fn main() -> eframe::Result {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("DATADROP_LOG")
-                .unwrap_or_else(|_| "warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    {
+        use tracing_subscriber::prelude::*;
+        let filter = tracing_subscriber::EnvFilter::try_from_env("DATADROP_LOG")
+            .unwrap_or_else(|_| "warn".into());
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_filter(filter),
+            )
+            // PostgreSQL's notices, for the results.
+            .with(datadrop_core::notices::layer())
+            .init();
+    }
 
     let config = match datadrop_core::ConfigDir::default_location() {
         Ok(c) => c,

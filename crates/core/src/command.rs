@@ -8,13 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::complete::Catalog;
 use crate::db::{ColumnInfo, StatementResult, TableInfo};
+use crate::diagnose::{self, ErrorSpan};
 use crate::diff::{Migration, TableEdit};
+use crate::error::CoreError;
 use crate::export::ExportFormat;
 use crate::history::HistoryEntry;
 use crate::import::ImportPreview;
 use crate::plan::Plan;
 use crate::profile::{Profile, ProfileSummary};
 use crate::schema::{ObjectKind, SchemaModel};
+use crate::sql::Dialect;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -326,6 +329,9 @@ pub struct QueryOutput {
     /// auto-commit is off), to commit or roll back.
     #[serde(default)]
     pub in_transaction: bool,
+    /// What the server said besides the results (notices, `PRINT`), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<crate::notices::ServerMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +340,41 @@ pub struct StatementError {
     pub index: usize,
     pub sql: String,
     pub message: String,
+    /// Where `sql` starts in the SQL that was run, in bytes.
+    #[serde(default)]
+    pub start: usize,
+    /// SQLSTATE, or the database's own error number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Where in `sql` it went wrong, when that's known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<ErrorSpan>,
+}
+
+impl StatementError {
+    /// Statement `index` (`sql`, starting at byte `start` of the script) failed
+    /// with `e`.
+    pub fn new(index: usize, start: usize, sql: &str, e: &CoreError, dialect: Dialect) -> Self {
+        let (code, at) = match e {
+            CoreError::Rejected { code, at, .. } => (code.clone(), *at),
+            _ => (None, None),
+        };
+        let message = e.to_string();
+        let span = match e {
+            CoreError::Rejected { .. } | CoreError::Database(_) => {
+                diagnose::locate(sql, &message, at, dialect)
+            }
+            _ => None,
+        };
+        Self {
+            index,
+            sql: sql.to_owned(),
+            message,
+            start,
+            code,
+            span,
+        }
+    }
 }
 
 #[cfg(test)]
