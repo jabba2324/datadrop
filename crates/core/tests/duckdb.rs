@@ -53,7 +53,10 @@ fn ok(q: QueryOutput) -> QueryOutput {
 async fn queries_edits_and_plans() {
     let dir = tempfile::tempdir().unwrap();
     let c = client(dir.path(), "duck");
-    let Output::Connected { server_version } = c
+    let Output::Connected {
+        server_version,
+        tables,
+    } = c
         .execute(Command::ProfileTest {
             name: "duck".into(),
         })
@@ -63,6 +66,7 @@ async fn queries_edits_and_plans() {
         panic!()
     };
     assert!(server_version.starts_with("DuckDB "), "{server_version}");
+    assert_eq!(tables, Some(0));
 
     // Values as DuckDB writes them.
     let q = ok(run(
@@ -233,4 +237,23 @@ async fn browses_and_recreates_the_schema() {
             .collect()
     };
     assert_eq!(names(&again), names(&m), "{sql}");
+}
+
+/// The text an error's span covers, in the whole script.
+fn marked(script: &str, q: &QueryOutput) -> String {
+    let e = q.error.as_ref().expect("an error");
+    let span = e.span.as_ref().unwrap_or_else(|| panic!("no span: {e:?}"));
+    script[e.start + span.range.start..e.start + span.range.end].to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_say_where() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = client(dir.path(), "duck");
+    let script = "SELECT 1;\nSELEC 2";
+    let q = run(&c, "duck", script, None).await;
+    assert_eq!(marked(script, &q), "SELEC");
+    let script = "SELECT 1;\nSELECT n\nFROM nope_table";
+    let q = run(&c, "duck", script, None).await;
+    assert_eq!(marked(script, &q), "nope_table");
 }

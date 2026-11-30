@@ -80,7 +80,7 @@ async fn queries_sessions_and_limits() {
         return;
     };
     let c = &db.client;
-    let Output::Connected { server_version } = c
+    let Output::Connected { server_version, .. } = c
         .execute(Command::ProfileTest {
             name: "test".into(),
         })
@@ -320,4 +320,24 @@ async fn browses_explains_imports_and_exports() {
         panic!()
     };
     assert_eq!(again, m, "{sql}");
+}
+
+/// The text an error's span covers, in the whole script.
+fn marked(script: &str, q: &QueryOutput) -> String {
+    let e = q.error.as_ref().expect("an error");
+    let span = e.span.as_ref().unwrap_or_else(|| panic!("no span: {e:?}"));
+    script[e.start + span.range.start..e.start + span.range.end].to_owned()
+}
+
+#[tokio::test]
+async fn errors_say_where() {
+    let Some(db) = setup("dd_ch_errors").await else {
+        return;
+    };
+    let script = "SELECT 1;\nSELEC 2";
+    let q = run(&db.client, "test", script, None).await;
+    assert_eq!(marked(script, &q), "SELEC");
+    let script = "SELECT 1;\nSELECT n\nFROM nope_table";
+    let q = run(&db.client, "test", script, None).await;
+    assert_eq!(marked(script, &q), "nope_table");
 }

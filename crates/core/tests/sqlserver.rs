@@ -96,7 +96,7 @@ async fn values_batches_and_sessions() {
         })
         .await
         .unwrap();
-    let Output::Connected { server_version } = out else {
+    let Output::Connected { server_version, .. } = out else {
         panic!("{out:?}")
     };
     assert!(
@@ -514,4 +514,23 @@ async fn edits_imports_and_transactions() {
         "{}",
         migration.script()
     );
+}
+
+/// The text an error's span covers, in the whole script.
+fn marked(script: &str, q: &QueryOutput) -> String {
+    let e = q.error.as_ref().expect("an error");
+    let span = e.span.as_ref().unwrap_or_else(|| panic!("no span: {e:?}"));
+    script[e.start + span.range.start..e.start + span.range.end].to_owned()
+}
+
+#[tokio::test]
+async fn errors_say_where() {
+    let Some(db) = setup("dd_ms_errors").await else {
+        return;
+    };
+    // A batch: the error's line is within it.
+    let script = "SELECT 1;\nSELECT n\nFROM nope_table";
+    let q = run(&db.client, "test", script, None).await;
+    assert_eq!(marked(script, &q), "nope_table");
+    assert_eq!(q.error.unwrap().code.as_deref(), Some("208"));
 }
