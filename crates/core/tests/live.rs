@@ -427,7 +427,8 @@ both!(errors_say_where, |driver, schema| async move {
     let p = prefix(&db, schema);
     let script = format!("SELECT 1;\nSELECT n\nFROM {p}nope_table");
     let q = run(&db.client, "test", &script, None).await;
-    assert_eq!(marked(&script, &q), "nope_table");
+    // PostgreSQL marks the qualified name.
+    assert_eq!(marked(&script, &q), format!("{p}nope_table"));
     if driver != Driver::Sqlite {
         assert!(q.error.unwrap().code.is_some());
     }
