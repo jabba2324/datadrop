@@ -46,13 +46,33 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p datadrop-cli -p datadrop-gui --features duckdb
 
+      # Before Package: with the Apple secrets set, this signs and notarises the
+      # binaries in place, so the CLI archives get the signed ones too.
+      - name: macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          version="${GITHUB_REF_NAME}"; [[ "${GITHUB_REF}" == refs/tags/* ]] || version="v0.0.0-dev"
+          mkdir -p dist
+          packaging/macos/package.sh "$version" ${{ matrix.target }} dist
+
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
           ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
           version="${GITHUB_REF_NAME}"; [[ "${GITHUB_REF}" == refs/tags/* ]] || version="dev"
-          mkdir dist
+          mkdir -p dist
           for bin in datadrop datadrop-gui; do
             name="${bin}-${version}-${{ matrix.target }}"
             mkdir "$name"
@@ -73,20 +93,6 @@ jobs:
           version="${GITHUB_REF_NAME}"; [[ "${GITHUB_REF}" == refs/tags/* ]] || version="v0.0.0-dev"
           sudo apt-get install -y -qq rpm >/dev/null
           packaging/linux/package.sh "$version" ${{ matrix.target }} dist
-
-      - name: macOS app
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: |
-          version="${GITHUB_REF_NAME}"; [[ "${GITHUB_REF}" == refs/tags/* ]] || version="v0.0.0-dev"
-          packaging/macos/package.sh "$version" ${{ matrix.target }} dist
 
       - name: Windows installer
         if: runner.os == 'Windows'
