@@ -30,6 +30,8 @@ pub enum ResultsAction {
     ClearFilter,
     /// Sort by this column on the server (all the rows, not only those shown).
     Sort(usize, usize),
+    /// Show where the query failed in the editor.
+    JumpToError,
 }
 
 pub fn results_ui(
@@ -75,20 +77,51 @@ pub fn results_ui(
         doc.shown_result = sets.len().saturating_sub(1);
     }
     let showing_plan = doc.view == ResultView::Plan && has_plan;
+    let showing_messages = doc.view == ResultView::Messages;
     let shown = sets.get(doc.shown_result).copied();
     let mut action = ResultsAction::None;
 
     // The views, what ran, and what to do with the result.
     ui.horizontal(|ui| {
-        // Switch between the last results and the last plan, when there are both.
-        if has_plan && doc.output.is_some() {
-            for (view, label) in [(ResultView::Results, "Results"), (ResultView::Plan, "Plan")] {
+        // Results, the messages, and the last plan (when there is one).
+        if doc.output.is_some() || has_plan {
+            let errors = crate::messages_view::error_count(doc);
+            let mut views = vec![
+                (ResultView::Results, "Results"),
+                (ResultView::Messages, "Messages"),
+            ];
+            if has_plan {
+                views.push((ResultView::Plan, "Plan"));
+            }
+            for (view, label) in views {
                 let on = doc.view == view;
-                let text = RichText::new(label).color(if on { p.text } else { p.muted });
+                let mut job = egui::text::LayoutJob::default();
+                RichText::new(label)
+                    .color(if on { p.text } else { p.muted })
+                    .append_to(
+                        &mut job,
+                        ui.style(),
+                        egui::FontSelection::Default,
+                        egui::Align::Center,
+                    );
+                if view == ResultView::Messages && errors > 0 {
+                    RichText::new(format!(
+                        "  {errors} error{}",
+                        if errors == 1 { "" } else { "s" }
+                    ))
+                    .size(11.0)
+                    .color(p.bad)
+                    .append_to(
+                        &mut job,
+                        ui.style(),
+                        egui::FontSelection::Default,
+                        egui::Align::Center,
+                    );
+                }
                 let b = if on {
-                    egui::Button::new(text).fill(p.hover).stroke(Stroke::NONE)
+                    egui::Button::new(job).fill(p.hover).stroke(Stroke::NONE)
                 } else {
-                    egui::Button::new(text).frame_when_inactive(false)
+                    egui::Button::new(job).frame_when_inactive(false)
                 };
                 if ui.add(b).clicked() {
                     doc.view = view;
@@ -96,11 +129,17 @@ pub fn results_ui(
             }
             ui.add_space(6.0);
         }
-        if !showing_plan && let Some(out) = &doc.output {
+        if !showing_plan
+            && !showing_messages
+            && let Some(out) = &doc.output
+        {
             summary(ui, out);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !showing_plan && let (Some(out), Some(i)) = (&doc.output, shown) {
+            if !showing_plan
+                && !showing_messages
+                && let (Some(out), Some(i)) = (&doc.output, shown)
+            {
                 if doc.exporting.is_some() {
                     ui.label(RichText::new("Exporting…").color(p.muted));
                     ui.spinner();
@@ -139,6 +178,18 @@ pub fn results_ui(
         }
         return action;
     }
+    if showing_messages {
+        let statements = doc
+            .ran
+            .as_ref()
+            .map(|(_, sql)| sql::batches(sql, dialect).len());
+        if crate::messages_view::messages_ui(ui, doc, statements)
+            == crate::messages_view::MessagesAction::JumpToError
+        {
+            action = ResultsAction::JumpToError;
+        }
+        return action;
+    }
     let Some(out) = &doc.output else {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
@@ -158,7 +209,10 @@ pub fn results_ui(
         });
         return action;
     };
-    error_box(ui, out);
+    let at = doc.error_mark.as_ref().map(|m| doc.line_col(m.range.start));
+    if error_box(ui, out, at) {
+        action = ResultsAction::JumpToError;
+    }
 
     if sets.len() > 1 {
         ui.add_space(2.0);
@@ -441,9 +495,11 @@ fn summary(ui: &mut egui::Ui, out: &QueryOutput) {
     }
 }
 
-/// The error a run stopped on (or that it was cancelled).
-fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
-    let Some(e) = &out.error else { return };
+/// The error a run stopped on (or that it was cancelled), and where it is in the
+/// editor (line and column), if that's known. True when Jump to line is clicked.
+fn error_box(ui: &mut egui::Ui, out: &QueryOutput, at: Option<(usize, usize)>) -> bool {
+    let Some(e) = &out.error else { return false };
+    let mut jump = false;
     let p = theme::colors(ui);
     let color = if out.cancelled { p.warn } else { p.bad };
     ui.add_space(6.0);
@@ -466,11 +522,23 @@ fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
                         .font(egui::FontId::new(13.0, theme::semibold()))
                         .color(p.text),
                 );
+                if let Some((line, _)) = at {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        jump = ui
+                            .button("Jump to line")
+                            .on_hover_text(format!("Select the error on line {line}"))
+                            .clicked();
+                    });
+                }
             });
             if !out.cancelled {
+                let place = match at {
+                    Some((line, col)) => format!(", line {line}, column {col}"),
+                    None => String::new(),
+                };
                 ui.label(
                     RichText::new(format!(
-                        "in statement {}: {}",
+                        "in statement {}{place}: {}",
                         e.index + 1,
                         one_line(&e.sql, 160)
                     ))
@@ -478,6 +546,7 @@ fn error_box(ui: &mut egui::Ui, out: &QueryOutput) {
                 );
             }
         });
+    jump
 }
 
 fn one_line(s: &str, max: usize) -> String {

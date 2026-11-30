@@ -16,6 +16,7 @@ use crate::export::{ExportFormat, ExportWriter};
 use crate::history::{self, History, HistoryEntry};
 use crate::import;
 use crate::keychain::Keychain;
+use crate::notices::ServerMessage;
 use crate::plan::Plan;
 use crate::profile::SshTunnel;
 use crate::profile::{Driver, Profile, ProfileStore};
@@ -648,11 +649,16 @@ impl Client {
             }
         }
         for (index, range) in statements.into_iter().enumerate() {
+            let start = range.start;
             let text = &sql[range];
             let live = guard.as_mut().expect("connected above");
             let interrupt = live.interrupter();
+            let notices = crate::notices::Collector::new();
             // Boxed so it can be dropped (ending its borrow of the session) on cancel.
-            let mut run = Box::pin(live.run_batch(text, max_rows));
+            let mut run = Box::pin(tracing::Instrument::instrument(
+                live.run_batch(text, max_rows),
+                notices.span(),
+            ));
             let mut outcome = tokio::select! {
                 r = &mut run => Some(r),
                 _ = cancel.cancelled() => None,
@@ -665,15 +671,27 @@ impl Client {
                 outcome = Some(run.as_mut().await);
             }
             drop(run);
+            let mut said = notices.take();
+            if let Some(live) = guard.as_mut() {
+                said.extend(live.take_messages());
+            }
+            out.messages
+                .extend(said.into_iter().map(|(severity, text)| ServerMessage {
+                    statement: index,
+                    severity,
+                    text,
+                }));
             let result = match outcome {
                 Some(Err(CoreError::Cancelled)) | None => {
                     stop_and_settle(&mut guard).await;
                     out.cancelled = true;
-                    out.error = Some(StatementError {
+                    out.error = Some(StatementError::new(
                         index,
-                        sql: text.to_owned(),
-                        message: CoreError::Cancelled.to_string(),
-                    });
+                        start,
+                        text,
+                        &CoreError::Cancelled,
+                        dialect,
+                    ));
                     break;
                 }
                 Some(r) => r,
@@ -691,11 +709,7 @@ impl Client {
                     if is_connection_lost(&e) {
                         guard.take();
                     }
-                    out.error = Some(StatementError {
-                        index,
-                        sql: text.to_owned(),
-                        message: e.to_string(),
-                    });
+                    out.error = Some(StatementError::new(index, start, text, &e, dialect));
                     break;
                 }
             }

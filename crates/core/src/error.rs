@@ -12,6 +12,14 @@ pub enum CoreError {
     InvalidProfile(String),
     #[error("{0}")]
     Database(String),
+    /// The database rejected a statement, and said why (and maybe where).
+    #[error("{message}")]
+    Rejected {
+        message: String,
+        /// SQLSTATE, or the database's own error number.
+        code: Option<String>,
+        at: Option<crate::diagnose::ReportedAt>,
+    },
     #[error("the query was cancelled")]
     Cancelled,
     #[error("{context}: {source}")]
@@ -66,7 +74,7 @@ impl CoreError {
             Self::ProfileNotFound(_) => "profile_not_found",
             Self::ProfileExists(_) => "profile_exists",
             Self::InvalidProfile(_) => "invalid_profile",
-            Self::Database(_) => "database",
+            Self::Database(_) | Self::Rejected { .. } => "database",
             Self::Cancelled => "cancelled",
             Self::Io { .. } => "io",
             Self::Invalid(_) => "invalid",
@@ -80,7 +88,24 @@ impl CoreError {
 
 impl From<sqlx::Error> for CoreError {
     fn from(e: sqlx::Error) -> Self {
-        Self::Database(describe_db_error(&e))
+        match &e {
+            sqlx::Error::Database(db) => {
+                let at = db
+                    .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                    .and_then(|pg| match pg.position()? {
+                        sqlx::postgres::PgErrorPosition::Original(c) => {
+                            Some(crate::diagnose::ReportedAt::Char(c))
+                        }
+                        _ => None,
+                    });
+                Self::Rejected {
+                    message: describe_db_error(&e),
+                    code: db.code().map(|c| c.into_owned()),
+                    at,
+                }
+            }
+            _ => Self::Database(describe_db_error(&e)),
+        }
     }
 }
 
