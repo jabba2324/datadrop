@@ -29,6 +29,23 @@ fn err(e: mssql_tds::error::Error) -> CoreError {
     use mssql_tds::error::Error as E;
     match e {
         E::OperationCancelledError(_) => CoreError::Cancelled,
+        // The first error is the cause; the rest follow from it.
+        E::SqlServerError { diagnostics } if !diagnostics.errors.is_empty() => {
+            let first = &diagnostics.errors[0];
+            CoreError::Rejected {
+                message: diagnostics
+                    .errors
+                    .iter()
+                    .map(|e| format!("{} ({})", e.message, e.number))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                code: Some(first.number.to_string()),
+                at: first
+                    .line_number
+                    .filter(|&l| l > 0)
+                    .map(|l| crate::diagnose::ReportedAt::Line(l as usize)),
+            }
+        }
         e => CoreError::Database(e.to_string()),
     }
 }

@@ -211,9 +211,108 @@ pub fn statements(
     Ok(out)
 }
 
+/// `schema.table`, quoted as needed.
+fn target(table: &SourceTable, dialect: Dialect) -> String {
+    let q = |name: &str| complete::quote_if_needed(name, dialect);
+    match &table.schema {
+        Some(s) => format!("{}.{}", q(s), q(&table.table)),
+        None => q(&table.table),
+    }
+}
+
+/// An `INSERT` for one row of a result (Copy row as INSERT). Values are quoted
+/// as for saving edits; the database converts them to the columns' types.
+pub fn insert(
+    dialect: Dialect,
+    table: &SourceTable,
+    columns: &[String],
+    values: &[Option<String>],
+) -> String {
+    let names: Vec<String> = columns
+        .iter()
+        .map(|c| complete::quote_if_needed(c, dialect))
+        .collect();
+    let values: Vec<String> = values
+        .iter()
+        .map(|v| literal(v.as_deref(), dialect))
+        .collect();
+    format!(
+        "INSERT INTO {} ({}) VALUES ({});",
+        target(table, dialect),
+        names.join(", "),
+        values.join(", ")
+    )
+}
+
+/// A filter condition for `column` equal (or not) to `value`. Numbers in a
+/// numeric column stay unquoted; NULL is `IS [NOT] NULL`.
+pub fn condition(
+    dialect: Dialect,
+    column: &str,
+    value: Option<&str>,
+    numeric: bool,
+    equal: bool,
+) -> String {
+    let c = complete::quote_if_needed(column, dialect);
+    match value {
+        None if equal => format!("{c} IS NULL"),
+        None => format!("{c} IS NOT NULL"),
+        Some(v) => {
+            let v = if numeric && v.trim().parse::<f64>().is_ok() {
+                v.trim().to_owned()
+            } else {
+                literal(Some(v), dialect)
+            };
+            format!("{c} {} {v}", if equal { "=" } else { "<>" })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_and_condition() {
+        let t = SourceTable {
+            schema: Some("shop".into()),
+            table: "order items".into(),
+        };
+        let cols = ["id".to_owned(), "note".to_owned()];
+        assert_eq!(
+            insert(Dialect::Postgres, &t, &cols, &[Some("1".into()), None]),
+            "INSERT INTO shop.\"order items\" (id, note) VALUES ('1', NULL);"
+        );
+        assert_eq!(
+            insert(
+                Dialect::Mysql,
+                &t,
+                &cols,
+                &[Some("1".into()), Some("it's \\".into())]
+            ),
+            "INSERT INTO shop.`order items` (id, note) VALUES ('1', 'it''s \\\\');"
+        );
+        assert_eq!(
+            condition(Dialect::Postgres, "total", Some("12.5"), true, true),
+            "total = 12.5"
+        );
+        assert_eq!(
+            condition(Dialect::Postgres, "total", Some("12.5"), false, false),
+            "total <> '12.5'"
+        );
+        assert_eq!(
+            condition(Dialect::SqlServer, "name", Some("café"), false, true),
+            "name = N'café'"
+        );
+        assert_eq!(
+            condition(Dialect::Sqlite, "Name", None, false, true),
+            "Name IS NULL"
+        );
+        assert_eq!(
+            condition(Dialect::Sqlite, "x", None, true, false),
+            "x IS NOT NULL"
+        );
+    }
 
     fn src(sql: &str) -> Option<(Option<String>, String)> {
         source_table(sql, Dialect::Postgres).map(|t| (t.schema, t.table))

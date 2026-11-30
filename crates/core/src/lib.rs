@@ -10,6 +10,7 @@ pub mod client;
 pub mod command;
 pub mod complete;
 pub mod db;
+pub mod diagnose;
 pub mod diagram;
 pub mod diff;
 #[cfg(feature = "duckdb")]
@@ -23,6 +24,7 @@ pub mod import;
 pub mod keychain;
 #[cfg(feature = "sqlserver")]
 pub mod mssql;
+pub mod notices;
 pub mod params;
 pub mod plan;
 pub mod profile;

@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 use crate::app::{App, ConfirmKind, canonical_db_path};
+use crate::editor::ResultView;
 
 /// The keychain the tests use: in memory, shared by every client in a test process.
 fn keychain() -> Keychain {
@@ -1238,4 +1239,214 @@ fn a_file_dropped_on_the_form_says_what_it_found() {
     h.get_by_label_contains("Opened SQLite");
     // Nothing is saved until the form is.
     assert!(h.state().profiles.is_empty());
+}
+
+#[test]
+fn a_failed_query_is_marked_in_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    run_tab(&mut h, "create table orders (id integer, total real)");
+    let text = "select 1;\nselect id, total\nfrom ordrs";
+    let out = run_tab(&mut h, text);
+    assert_eq!(out.error.as_ref().map(|e| e.index), Some(1));
+    h.run_steps(2);
+    let mark = h.state().docs[0]
+        .error_mark
+        .clone()
+        .expect("the error is marked");
+    assert_eq!(&text[mark.range.clone()], "ordrs");
+    assert!(mark.exact);
+    assert_eq!(mark.message, "no such table: ordrs");
+
+    // The results pane says where, and jumps there.
+    h.get_by_label_contains("line 3, column 6");
+    h.get_by_label("Jump to line").click();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    assert_eq!(
+        h.state().docs[0].cursor_range(&ctx),
+        Some(mark.range.clone())
+    );
+
+    // Typing clears it.
+    h.get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .type_text("x");
+    h.run_steps(2);
+    assert!(h.state().docs[0].error_mark.is_none());
+}
+
+#[test]
+fn an_error_in_a_selection_is_marked_where_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let text = "select 1;\nselect nope from (select 1 as id);";
+    h.state_mut().docs[0].text = text.into();
+    let start = text.find("select nope").unwrap();
+    h.state_mut().docs[0].select = Some(start..text.len());
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    h.state_mut().run(&ctx, false);
+    until(&mut h, "the query", |a| {
+        a.docs[0].output.is_some() && a.docs[0].running.is_none()
+    });
+    h.run_steps(1);
+    let mark = h.state().docs[0]
+        .error_mark
+        .clone()
+        .expect("the error is marked");
+    assert_eq!(&text[mark.range], "nope");
+}
+
+#[test]
+fn messages_show_the_error_and_what_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let out = run_tab(&mut h, "create table fruit (name text)");
+    assert!(out.error.is_none());
+    let text = "insert into fruit values ('lemon');\nselect nme from fruit";
+    run_tab(&mut h, text);
+    h.run_steps(3);
+    // Nothing came back, so it opens on the error.
+    assert_eq!(h.state().docs[0].view, ResultView::Messages);
+    h.get_by_label_contains("1 error");
+    h.get_by_label_contains("ERROR");
+    // In the error, and in the list of what ran.
+    assert_eq!(
+        h.get_all_by_label_contains("no such column: nme").count(),
+        2
+    );
+    h.get_by_label_contains("Statement 2 of 2, line 2, column 8");
+    h.get_by_label_contains("EARLIER IN THIS TAB");
+    let log: Vec<_> = h.state().docs[0]
+        .log
+        .iter()
+        .map(|e| (e.sql.clone(), e.outcome.clone()))
+        .collect();
+    use crate::editor::LogOutcome;
+    assert_eq!(
+        log,
+        [
+            (
+                "create table fruit (name text)".into(),
+                LogOutcome::Affected(0)
+            ),
+            (
+                "insert into fruit values ('lemon')".into(),
+                LogOutcome::Affected(1)
+            ),
+            (
+                "select nme from fruit".into(),
+                LogOutcome::Failed("no such column: nme".into())
+            ),
+        ]
+    );
+    h.get_by_label("Jump to line").click();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    let mark = h.state().docs[0].error_mark.clone().unwrap();
+    assert_eq!(h.state().docs[0].cursor_range(&ctx), Some(mark.range));
+
+    // A run that works goes back to the results, and the badge goes.
+    run_tab(&mut h, "select name from fruit");
+    h.run_steps(3);
+    assert_eq!(h.state().docs[0].view, ResultView::Results);
+    assert!(h.query_by_label_contains("1 error").is_none());
+}
+
+/// Click `item` in the open menu; what it copied.
+fn copied(h: &mut Harness<'static, App>, item: &str) -> String {
+    h.get_by_label(item).click();
+    h.step();
+    h.output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{item} copied nothing"))
+}
+
+#[test]
+fn the_cell_menu_copies_and_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    run_tab(
+        &mut h,
+        "create table fruit (id integer primary key, name text, note text); \
+         insert into fruit values (1, 'lemon', 'sour, yellow'), (2, 'lime', NULL), (3, 'fig', 'it''s sweet')",
+    );
+    run_tab(&mut h, "select * from fruit");
+    h.run_steps(3);
+
+    h.get_by_label("lemon").click_secondary();
+    h.run_steps(2);
+    assert_eq!(
+        copied(&mut h, "Copy row as INSERT"),
+        "INSERT INTO fruit (id, name, note) VALUES ('1', 'lemon', 'sour, yellow');"
+    );
+    h.run_steps(2);
+    h.get_by_label("lemon").click_secondary();
+    h.run_steps(2);
+    assert_eq!(
+        copied(&mut h, "Copy row as CSV"),
+        "id,name,note\r\n1,lemon,\"sour, yellow\"\r\n"
+    );
+
+    // Pick rows 1 and 3 by their numbers: the menu acts on both.
+    h.run_steps(2);
+    // The row number comes before the id cell with the same text.
+    h.get_all_by_label("1").next().unwrap().click();
+    h.run_steps(1);
+    h.get_all_by_label("3")
+        .next()
+        .unwrap()
+        .click_modifiers(egui::Modifiers::COMMAND);
+    h.run_steps(2);
+    assert_eq!(h.state().docs[0].grid.selected.len(), 2);
+    h.get_by_label("fig").click_secondary();
+    h.run_steps(2);
+    assert_eq!(
+        copied(&mut h, "Copy 2 rows as INSERT"),
+        "INSERT INTO fruit (id, name, note) VALUES ('1', 'lemon', 'sour, yellow');\n\
+         INSERT INTO fruit (id, name, note) VALUES ('3', 'fig', 'it''s sweet');"
+    );
+
+    // Filter on a value: the query runs again with it.
+    h.run_steps(2);
+    h.get_by_label("lime").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Filter: name <> 'lime'").click();
+    until(&mut h, "the filtered rows", |a| {
+        a.docs[0].running.is_none()
+            && a.docs[0]
+                .output
+                .as_ref()
+                .is_some_and(|o| o.results[0].rows.len() == 2)
+    });
+    // And again, on top of that one.
+    h.run_steps(2);
+    h.get_by_label("sour, yellow").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Filter: note = 'sour, yellow'").click();
+    until(&mut h, "one row", |a| {
+        a.docs[0].running.is_none()
+            && a.docs[0]
+                .output
+                .as_ref()
+                .is_some_and(|o| o.results[0].rows.len() == 1)
+    });
+    assert_eq!(
+        h.state().docs[0].filter.as_ref().unwrap().applied,
+        "(name <> 'lime') AND note = 'sour, yellow'"
+    );
 }
