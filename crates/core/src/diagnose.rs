@@ -68,6 +68,7 @@ pub fn locate(
     };
     let point = point
         .or_else(|| line_col(sql, message))
+        .or_else(|| clickhouse_position(sql, message))
         .or_else(|| duckdb_caret(sql, message))
         .or_else(|| mysql_near(sql, message));
     if let Some(at) = point {
@@ -268,6 +269,17 @@ fn line_col(sql: &str, message: &str) -> Option<usize> {
     Some(line.start + off)
 }
 
+/// ClickHouse, on one line: `failed at position 7 (FORM)`, a character from 1.
+fn clickhouse_position(sql: &str, message: &str) -> Option<usize> {
+    let rest = &message[message.find("failed at position ")? + 19..];
+    let n: usize = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    char_offset(sql, n.checked_sub(1)?)
+}
+
 /// DuckDB: `LINE 2: FROM order o` with a `^` under the fault on the next line.
 /// Long lines are cut, with `...` at the start.
 fn duckdb_caret(sql: &str, message: &str) -> Option<usize> {
@@ -364,6 +376,16 @@ mod tests {
         assert_eq!(
             at(SQL, locate(SQL, m, None, Dialect::ClickHouse)),
             Some(("order", true))
+        );
+    }
+
+    #[test]
+    fn clickhouse_position_alone() {
+        let sql = "SELEC 2";
+        let m = "Code: 62. Syntax error: failed at position 1 (SELEC): SELEC 2. Maybe you meant: SELECT. (SYNTAX_ERROR)";
+        assert_eq!(
+            at(sql, locate(sql, m, None, Dialect::ClickHouse)),
+            Some(("SELEC", true))
         );
     }
 
