@@ -230,10 +230,31 @@ fn token_at(sql: &str, at: usize, dialect: Dialect) -> Range<usize> {
                 .find(|t| t.range.start >= at && !is_blank(t.kind))
                 .or_else(|| tokens.iter().rev().find(|t| !is_blank(t.kind)))
         });
-    match found {
-        Some(t) => t.range.clone(),
-        None => sql.len()..sql.len(),
+    let Some(t) = found else {
+        return sql.len()..sql.len();
+    };
+    // A qualified name (`schema.table`, `t.column`) is marked whole: PostgreSQL
+    // points at its start.
+    let mut range = t.range.clone();
+    if is_name(t.kind) {
+        let after = range.end;
+        let mut rest = tokens.iter().skip_while(|x| x.range.start < after);
+        while let (Some(dot), Some(next)) = (rest.next(), rest.next()) {
+            if dot.kind == TokenKind::Punctuation
+                && &sql[dot.range.clone()] == "."
+                && is_name(next.kind)
+            {
+                range.end = next.range.end;
+            } else {
+                break;
+            }
+        }
     }
+    range
+}
+
+fn is_name(kind: TokenKind) -> bool {
+    matches!(kind, TokenKind::Identifier | TokenKind::QuotedIdentifier)
 }
 
 fn is_blank(kind: TokenKind) -> bool {
@@ -347,6 +368,14 @@ mod tests {
         let m = r#"relation "order" does not exist (42P01)"#;
         let s = locate(SQL, m, Some(ReportedAt::Char(34)), Dialect::Postgres);
         assert_eq!(at(SQL, s), Some(("order", true)));
+    }
+
+    #[test]
+    fn a_qualified_name_is_marked_whole() {
+        let sql = "select *\nfrom shop.\"Order\" o";
+        let m = "relation \"shop.Order\" does not exist (42P01)";
+        let s = locate(sql, m, Some(ReportedAt::Char(15)), Dialect::Postgres);
+        assert_eq!(at(sql, s), Some(("shop.\"Order\"", true)));
     }
 
     #[test]
