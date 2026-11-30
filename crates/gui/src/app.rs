@@ -117,27 +117,30 @@ pub struct App {
     /// macOS: the menus in the system menu bar (the window then has none).
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::native_menu::NativeMenu>,
+    /// The command palette, while it's open.
+    pub palette: Option<crate::palette::Palette>,
 }
 
-const RUN_ALL: KeyboardShortcut =
+pub const RUN_ALL: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Enter);
-const RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter);
-const SAVE_AS: KeyboardShortcut =
+pub const RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter);
+pub const SAVE_AS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
-const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
-const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
-const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
-const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
-const FORMAT: KeyboardShortcut =
+pub const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+pub const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+pub const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+pub const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
+pub const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+pub const FORMAT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
-const ANALYZE: KeyboardShortcut =
+pub const ANALYZE: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::E);
-const EXPLAIN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
-const REPLACE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
+pub const EXPLAIN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
+pub const REPLACE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
 const FIND_PREV: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F3);
 const FIND_NEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F3);
 const COMPLETE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::Space);
+pub const PALETTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 
 enum Shortcut {
     RunAll,
@@ -155,6 +158,7 @@ enum Shortcut {
     FindPrev,
     FindNext,
     Complete,
+    Palette,
 }
 
 impl App {
@@ -196,6 +200,7 @@ impl App {
             quitting: false,
             #[cfg(target_os = "macos")]
             native_menu: None,
+            palette: None,
         };
         app.refresh_profiles();
         for path in app.settings.open_files.clone() {
@@ -1167,6 +1172,7 @@ impl App {
             || self.import.is_some()
             || self.editor.is_some()
             || self.diff.is_some()
+            || self.palette.is_some()
     }
 
     /// Files dropped on the window: a database file becomes a connection, any other
@@ -1269,13 +1275,17 @@ impl App {
                 (FIND_PREV, Shortcut::FindPrev),
                 (FIND_NEXT, Shortcut::FindNext),
                 (COMPLETE, Shortcut::Complete),
+                (PALETTE, Shortcut::Palette),
             ]
             .into_iter()
             .filter(|(_, s)| {
                 !menu_keys
                     || matches!(
                         s,
-                        Shortcut::FindPrev | Shortcut::FindNext | Shortcut::Complete
+                        Shortcut::FindPrev
+                            | Shortcut::FindNext
+                            | Shortcut::Complete
+                            | Shortcut::Palette
                     )
             })
             .find(|(k, _)| i.consume_shortcut(k))
@@ -1303,6 +1313,7 @@ impl App {
             Some(Shortcut::FindPrev) => self.find_step(false),
             Some(Shortcut::FindNext) => self.find_step(true),
             Some(Shortcut::Complete) => self.docs[self.active].force_completion = true,
+            Some(Shortcut::Palette) => self.palette = Some(crate::palette::Palette::new()),
             None => {}
         }
         if self.find.open && ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -1528,6 +1539,7 @@ impl App {
 
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let p = theme::colors(ui);
+        let mut open_palette = false;
         let mut close = None;
         let mut activate = None;
         let height = 38.0;
@@ -1628,7 +1640,34 @@ impl App {
                         }
                     });
                 });
+            // The command palette, over the strip's right end (the top bar is
+            // full). A child UI, so the tabs' layout doesn't move.
+            let strip = ui.min_rect();
+            let search = format!(
+                "{}  Search   {}",
+                icon::MAGNIFYING_GLASS,
+                ui.ctx().format_shortcut(&PALETTE)
+            );
+            let width = 150.0;
+            let at = egui::Rect::from_center_size(
+                egui::pos2(strip.right() - width / 2.0 - 8.0, strip.center().y),
+                egui::vec2(width, 26.0),
+            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at));
+            if child
+                .add_sized(
+                    at.size(),
+                    egui::Button::new(RichText::new(search).color(p.faint)).fill(p.panel),
+                )
+                .on_hover_text("Search tables, commands and files")
+                .clicked()
+            {
+                open_palette = true;
+            }
         });
+        if open_palette {
+            self.palette = Some(crate::palette::Palette::new());
+        }
         let r = ui.min_rect();
         ui.painter()
             .hline(r.x_range(), r.bottom(), Stroke::new(1.0, p.border));
@@ -2495,7 +2534,68 @@ impl App {
         }
     }
 
+    /// The command palette, and what was picked in it.
+    fn palette_ui(&mut self, ctx: &egui::Context) {
+        if self.palette.is_none() {
+            return;
+        }
+        // The tables of every connection a tab is on (loading any not read yet).
+        let mut profiles: Vec<String> =
+            self.docs.iter().filter_map(|d| d.profile.clone()).collect();
+        profiles.sort();
+        profiles.dedup();
+        let catalogs: Vec<(String, Arc<Catalog>)> = profiles
+            .into_iter()
+            .map(|p| (p.clone(), self.catalog_for(Some(p))))
+            .collect();
+        let files = self.settings.recent_files.clone();
+        let sources = crate::palette::Sources {
+            catalogs: &catalogs,
+            files: &files,
+            has_schema: self.active_schema().is_some(),
+        };
+        let Some(done) = self.palette.as_mut().and_then(|p| p.ui(ctx, &sources)) else {
+            return;
+        };
+        self.palette = None;
+        let crate::palette::PaletteDone::Pick { item, new_tab } = done else {
+            return;
+        };
+        match item {
+            crate::palette::Item::Table {
+                profile,
+                schema,
+                name,
+                ..
+            } => {
+                let doc = &self.docs[self.active];
+                if !new_tab && doc.text.trim().is_empty() && doc.running.is_none() {
+                    // An empty tab shows the rows itself.
+                    let dialect = self.dialect_of(Some(&profile));
+                    let sql = format!(
+                        "SELECT * FROM {}.{} LIMIT 100;",
+                        sql::quote_ident(&schema, dialect),
+                        sql::quote_ident(&name, dialect)
+                    );
+                    let i = self.active;
+                    self.docs[i].profile = Some(profile);
+                    self.docs[i].text = sql;
+                    self.run_whole(i);
+                } else {
+                    self.browser_action(BrowserAction::OpenTable {
+                        profile,
+                        schema,
+                        table: name,
+                    });
+                }
+            }
+            crate::palette::Item::Command(cmd) => self.menu_command(ctx, cmd),
+            crate::palette::Item::File(path) => self.open_path(&path),
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.palette_ui(ctx);
         for d in &mut self.diagrams {
             d.ui(ctx, &mut self.toasts);
         }

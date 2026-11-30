@@ -15,6 +15,7 @@ mod import_dialog;
 mod kit;
 mod messages_view;
 mod native_menu;
+mod palette;
 mod params_dialog;
 mod plan_view;
 mod profile_form;
