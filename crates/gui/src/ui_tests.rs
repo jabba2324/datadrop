@@ -1239,3 +1239,95 @@ fn a_file_dropped_on_the_form_says_what_it_found() {
     // Nothing is saved until the form is.
     assert!(h.state().profiles.is_empty());
 }
+
+/// Click `item` in the open menu; what it copied.
+fn copied(h: &mut Harness<'static, App>, item: &str) -> String {
+    h.get_by_label(item).click();
+    h.step();
+    h.output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{item} copied nothing"))
+}
+
+#[test]
+fn the_cell_menu_copies_and_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    run_tab(
+        &mut h,
+        "create table fruit (id integer primary key, name text, note text); \
+         insert into fruit values (1, 'lemon', 'sour, yellow'), (2, 'lime', NULL), (3, 'fig', 'it''s sweet')",
+    );
+    run_tab(&mut h, "select * from fruit");
+    h.run_steps(3);
+
+    h.get_by_label("lemon").click_secondary();
+    h.run_steps(2);
+    assert_eq!(
+        copied(&mut h, "Copy row as INSERT"),
+        "INSERT INTO fruit (id, name, note) VALUES ('1', 'lemon', 'sour, yellow');"
+    );
+    h.run_steps(2);
+    h.get_by_label("lemon").click_secondary();
+    h.run_steps(2);
+    assert_eq!(
+        copied(&mut h, "Copy row as CSV"),
+        "id,name,note\r\n1,lemon,\"sour, yellow\"\r\n"
+    );
+
+    // Pick rows 1 and 3 by their numbers: the menu acts on both.
+    h.run_steps(2);
+    // The row number comes before the id cell with the same text.
+    h.get_all_by_label("1").next().unwrap().click();
+    h.run_steps(1);
+    h.get_all_by_label("3")
+        .next()
+        .unwrap()
+        .click_modifiers(egui::Modifiers::COMMAND);
+    h.run_steps(2);
+    assert_eq!(h.state().docs[0].grid.selected.len(), 2);
+    h.get_by_label("fig").click_secondary();
+    h.run_steps(2);
+    assert_eq!(
+        copied(&mut h, "Copy 2 rows as INSERT"),
+        "INSERT INTO fruit (id, name, note) VALUES ('1', 'lemon', 'sour, yellow');\n\
+         INSERT INTO fruit (id, name, note) VALUES ('3', 'fig', 'it''s sweet');"
+    );
+
+    // Filter on a value: the query runs again with it.
+    h.run_steps(2);
+    h.get_by_label("lime").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Filter: name <> 'lime'").click();
+    until(&mut h, "the filtered rows", |a| {
+        a.docs[0].running.is_none()
+            && a.docs[0]
+                .output
+                .as_ref()
+                .is_some_and(|o| o.results[0].rows.len() == 2)
+    });
+    // And again, on top of that one.
+    h.run_steps(2);
+    h.get_by_label("sour, yellow").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Filter: note = 'sour, yellow'").click();
+    until(&mut h, "one row", |a| {
+        a.docs[0].running.is_none()
+            && a.docs[0]
+                .output
+                .as_ref()
+                .is_some_and(|o| o.results[0].rows.len() == 1)
+    });
+    assert_eq!(
+        h.state().docs[0].filter.as_ref().unwrap().applied,
+        "(name <> 'lime') AND note = 'sour, yellow'"
+    );
+}

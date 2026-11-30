@@ -46,6 +46,10 @@ pub struct GridEdit {
     pub sort: Option<(usize, bool)>,
     /// The rows in display order (indexes into the result's rows), for `sort`.
     order: Option<((usize, bool), Vec<usize>)>,
+    /// Rows picked by their numbers (indexes into the result's rows).
+    pub selected: std::collections::BTreeSet<usize>,
+    /// Where a Shift-click range starts (a display position).
+    pub anchor: Option<usize>,
 }
 
 impl Default for GridEdit {
@@ -58,6 +62,8 @@ impl Default for GridEdit {
             review: None,
             sort: None,
             order: None,
+            selected: Default::default(),
+            anchor: None,
         }
     }
 }
