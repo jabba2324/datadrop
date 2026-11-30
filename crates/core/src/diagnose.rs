@@ -47,11 +47,12 @@ pub fn locate(
             Some(char_offset(sql, c - 1).filter(|&b| b <= sql.len())?)
         }
         Some(ReportedAt::Line(l)) if l > 0 => {
-            // A line alone: point at its first token, if the name it complains
-            // about isn't on it.
+            // A line alone. SQL Server gives the line its statement starts on,
+            // so the name it complains about is looked for from there to the
+            // end; failing that, the whole line is marked.
             let line = line_range(sql, l)?;
             if let Some(span) = missing(message)
-                .and_then(|m| find_name(&sql[line.clone()], &m.name, dialect))
+                .and_then(|m| find_name(&sql[line.start..], &m.name, dialect))
                 .map(|r| r.start + line.start..r.end + line.start)
             {
                 return Some(ErrorSpan {
@@ -389,6 +390,9 @@ mod tests {
     fn sql_server_line_finds_the_name_on_it() {
         let m = "Invalid object name 'order'. (208)";
         let s = locate(SQL, m, Some(ReportedAt::Line(3)), Dialect::SqlServer);
+        assert_eq!(at(SQL, s), Some(("order", true)));
+        // The line the statement starts on, with the name further down.
+        let s = locate(SQL, m, Some(ReportedAt::Line(1)), Dialect::SqlServer);
         assert_eq!(at(SQL, s), Some(("order", true)));
         let s = locate(
             SQL,
