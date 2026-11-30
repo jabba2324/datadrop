@@ -329,6 +329,9 @@ pub struct QueryOutput {
     /// auto-commit is off), to commit or roll back.
     #[serde(default)]
     pub in_transaction: bool,
+    /// What the server said besides the results (notices, `PRINT`), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<crate::notices::ServerMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

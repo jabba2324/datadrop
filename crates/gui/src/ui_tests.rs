@@ -5,6 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 use crate::app::{App, ConfirmKind, canonical_db_path};
+use crate::editor::ResultView;
 
 /// The keychain the tests use: in memory, shared by every client in a test process.
 fn keychain() -> Keychain {
@@ -1298,4 +1299,62 @@ fn an_error_in_a_selection_is_marked_where_it_is() {
         .clone()
         .expect("the error is marked");
     assert_eq!(&text[mark.range], "nope");
+}
+
+#[test]
+fn messages_show_the_error_and_what_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let out = run_tab(&mut h, "create table fruit (name text)");
+    assert!(out.error.is_none());
+    let text = "insert into fruit values ('lemon');\nselect nme from fruit";
+    run_tab(&mut h, text);
+    h.run_steps(3);
+    // Nothing came back, so it opens on the error.
+    assert_eq!(h.state().docs[0].view, ResultView::Messages);
+    h.get_by_label_contains("1 error");
+    h.get_by_label_contains("ERROR");
+    // In the error, and in the list of what ran.
+    assert_eq!(
+        h.get_all_by_label_contains("no such column: nme").count(),
+        2
+    );
+    h.get_by_label_contains("Statement 2 of 2, line 2, column 8");
+    h.get_by_label_contains("EARLIER IN THIS TAB");
+    let log: Vec<_> = h.state().docs[0]
+        .log
+        .iter()
+        .map(|e| (e.sql.clone(), e.outcome.clone()))
+        .collect();
+    use crate::editor::LogOutcome;
+    assert_eq!(
+        log,
+        [
+            (
+                "create table fruit (name text)".into(),
+                LogOutcome::Affected(0)
+            ),
+            (
+                "insert into fruit values ('lemon')".into(),
+                LogOutcome::Affected(1)
+            ),
+            (
+                "select nme from fruit".into(),
+                LogOutcome::Failed("no such column: nme".into())
+            ),
+        ]
+    );
+    h.get_by_label("Jump to line").click();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    let mark = h.state().docs[0].error_mark.clone().unwrap();
+    assert_eq!(h.state().docs[0].cursor_range(&ctx), Some(mark.range));
+
+    // A run that works goes back to the results, and the badge goes.
+    run_tab(&mut h, "select name from fruit");
+    h.run_steps(3);
+    assert_eq!(h.state().docs[0].view, ResultView::Results);
+    assert!(h.query_by_label_contains("1 error").is_none());
 }
