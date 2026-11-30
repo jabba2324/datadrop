@@ -1239,3 +1239,79 @@ fn a_file_dropped_on_the_form_says_what_it_found() {
     // Nothing is saved until the form is.
     assert!(h.state().profiles.is_empty());
 }
+
+#[test]
+fn the_palette_finds_tables_commands_and_files() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    let sql_file = dir.path().join("monthly_report.sql");
+    std::fs::write(&sql_file, "select 1").unwrap();
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    h.state_mut().settings.recent_files = vec![sql_file.clone()];
+    run_tab(
+        &mut h,
+        "create table fruit (id integer primary key, name text)",
+    );
+    h.state_mut().docs[0].text.clear();
+    h.state_mut().docs[0].saved_text.clear();
+
+    // ⌘K / Ctrl+K opens it; a table opens in the empty tab.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.run_steps(2);
+    assert!(h.state().palette.is_some());
+    h.state_mut().palette.as_mut().unwrap().query = "frt".into();
+    until(&mut h, "the table", |a| {
+        a.palette.is_some() && a.docs[0].profile.is_some()
+    });
+    for _ in 0..40 {
+        h.run_steps(1);
+        if h.query_by_label_contains("local · main").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "the rows", |a| {
+        a.palette.is_none() && a.docs[0].running.is_none() && a.docs[0].output.is_some()
+    });
+    assert_eq!(h.state().docs.len(), 1);
+    assert!(
+        h.state().docs[0].text.contains("fruit"),
+        "{}",
+        h.state().docs[0].text
+    );
+
+    // Commands only (Tab), picked with the keyboard.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.run_steps(2);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(1);
+    assert!(h.state().palette.as_ref().unwrap().commands_only);
+    h.state_mut().palette.as_mut().unwrap().query = "new tab".into();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().palette.is_none());
+    assert_eq!(h.state().docs.len(), 2);
+
+    // A recent file, and Esc closes without doing anything.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.run_steps(2);
+    h.state_mut().palette.as_mut().unwrap().query = "monthly".into();
+    h.run_steps(2);
+    h.get_by_label_contains("RECENT FILES");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .docs
+            .iter()
+            .any(|d| d.path.as_deref() == Some(sql_file.as_path()))
+    );
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().palette.is_none());
+}
