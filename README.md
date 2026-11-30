@@ -127,8 +127,14 @@ Download from the [releases page](https://github.com/jabba2324/datadrop/releases
   `datadrop-….x86_64.rpm` / `.aarch64.rpm` (Fedora, RHEL, openSUSE), with a desktop
   entry.
 
-There are plain archives for every platform too: `datadrop-gui-…` is the desktop app
-and `datadrop-…` the command line. Each release has a `SHA256SUMS` file signed with
+  On other distributions, unpack `datadrop-…-unknown-linux-gnu.tar.gz` and run
+  `datadrop-gui` from it.
+
+Every download has both the desktop app and the `datadrop` command line. On macOS the
+command line is inside the app; link it onto your PATH with
+`ln -s /Applications/DataDrop.app/Contents/MacOS/datadrop /usr/local/bin/datadrop`.
+
+Each release has a `SHA256SUMS` file signed with
 [minisign](https://jedisct1.github.io/minisign/):
 
 ```sh

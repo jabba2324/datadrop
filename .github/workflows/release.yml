@@ -46,23 +46,21 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p datadrop-cli -p datadrop-gui --features duckdb
 
-      - name: Package
+      - run: mkdir dist
+        shell: bash
+
+      # Every installer below carries both binaries. Linux also gets one plain
+      # tarball, for distributions the .deb and .rpm don't cover.
+      - name: Linux tarball
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
           version="${GITHUB_REF_NAME}"; [[ "${GITHUB_REF}" == refs/tags/* ]] || version="dev"
-          mkdir dist
-          for bin in datadrop datadrop-gui; do
-            name="${bin}-${version}-${{ matrix.target }}"
-            mkdir "$name"
-            cp "target/${{ matrix.target }}/release/${bin}${ext}" README.md LICENSE "$name/"
-            if [[ -n "$ext" ]]; then
-              7z a -bd "dist/${name}.zip" "$name" >/dev/null
-            else
-              tar -czf "dist/${name}.tar.gz" "$name"
-            fi
-          done
+          name="datadrop-${version}-${{ matrix.target }}"
+          mkdir "$name"
+          cp target/${{ matrix.target }}/release/{datadrop,datadrop-gui} README.md LICENSE "$name/"
+          tar -czf "dist/${name}.tar.gz" "$name"
           ls -l dist
 
       # Installers: .deb and .rpm, a .dmg with DataDrop.app, a setup .exe.
