@@ -104,7 +104,18 @@ mkdir "$stage"
 cp -R "$app" "$stage/"
 ln -s /Applications "$stage/Applications"
 dmg="$out/DataDrop-$version-$target.dmg"
-hdiutil create -volname "DataDrop" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null
+rm -f "$dmg"
+# diskutil image replaces hdiutil's create on newer macOS; older runners only have hdiutil.
+if diskutil image create from -h >/dev/null 2>&1; then
+  # It writes progress to stderr: shown only if it fails.
+  if ! diskutil image create from --format UDZO --volumeName "DataDrop" "$stage" "$dmg" \
+      >/dev/null 2>"$work/dmg.log"; then
+    cat "$work/dmg.log" >&2
+    exit 1
+  fi
+else
+  hdiutil create -volname "DataDrop" -srcfolder "$stage" -format UDZO "$dmg" >/dev/null
+fi
 
 if [ -n "$signed" ]; then
   codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
