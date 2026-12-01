@@ -8,8 +8,8 @@
 #   or an Apple ID
 #     APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD (an app-specific password).
 # Otherwise it's signed ad hoc (it then opens with right-click → Open the first time).
-# Signing also signs the binaries in target/<target>/release in place, so run this
-# before they're put in the CLI archives.
+# The command line ships only inside DataDrop.app, so only the app and the .dmg are
+# signed and notarised.
 set -euo pipefail
 version="$1"; target="$2"; out="$3"
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -66,17 +66,6 @@ notarise_file() {
   fi
 }
 
-# The bare binaries, for the CLI archives. A ticket can't be stapled to a bare
-# binary, but once notarised Gatekeeper finds it online the first time it runs.
-if [ -n "$signed" ]; then
-  sign "$bin/datadrop" "$bin/datadrop-gui"
-  if [ -n "$notarise" ]; then
-    ditto -c -k --keepParent "$bin/datadrop" "$work/cli.zip"
-    zip -qj "$work/cli.zip" "$bin/datadrop-gui"
-    notarise_file "$work/cli.zip"
-  fi
-fi
-
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/datadrop-gui" "$bin/datadrop" "$app/Contents/MacOS/"
 sed "s/__VERSION__/${version#v}/g" "$here/Info.plist" > "$app/Contents/Info.plist"
@@ -91,7 +80,9 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/DataDrop.icns"
 
 if [ -n "$signed" ]; then
-  # datadrop is already signed; signing the bundle signs datadrop-gui, its main executable.
+  # The command line first: signing the bundle signs only its main executable
+  # (datadrop-gui), and notarising needs every executable in it signed.
+  sign "$app/Contents/MacOS/datadrop"
   sign "$app"
 else
   echo "::warning::No Apple signing identity: DataDrop.app is signed ad hoc, not notarised"
