@@ -1452,7 +1452,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "datadrop-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "datadrop-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "apple-native-keyring-store",
  "csv",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "datadrop-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "datadrop-core",
  "eframe",
