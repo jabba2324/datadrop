@@ -119,8 +119,8 @@ Supabase…) may well work, but they haven't been tested.
 
 Download from the [releases page](https://github.com/jabba2324/datadrop/releases):
 
-- **macOS** (Apple Silicon): `DataDrop-….dmg`; drag DataDrop to Applications. Until
-  releases are notarised, open it the first time with right-click → Open.
+- **macOS** (Apple Silicon): `DataDrop-….dmg`; drag DataDrop to Applications. It's
+  signed and notarised by Apple.
 - **Windows**: `DataDrop-…-setup.exe` installs the app (with a Start menu entry, and
   optionally the `datadrop` command on your PATH), for you or for everyone.
 - **Linux**: `datadrop_…_amd64.deb` / `_arm64.deb` (Debian, Ubuntu) or
