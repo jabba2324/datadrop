@@ -15,6 +15,8 @@ pub mod diagram;
 pub mod diff;
 #[cfg(feature = "duckdb")]
 pub mod duck;
+#[cfg(feature = "dynamodb")]
+pub mod dynamo;
 pub mod edit;
 pub mod error;
 pub mod export;
@@ -42,7 +44,8 @@ pub use history::HistoryEntry;
 pub use keychain::Keychain;
 pub use plan::{Plan, PlanNode};
 pub use profile::{
-    Driver, PasswordStorage, Profile, ProfileStore, ProfileSummary, SshAuth, SshTunnel, SslMode,
+    AwsTarget, DYNAMODB_SCHEMA, Driver, PasswordStorage, Profile, ProfileStore, ProfileSummary,
+    SshAuth, SshTunnel, SslMode,
 };
 pub use schema::{ObjectKind, SchemaModel, TableModel};
 pub use tokio_util::sync::CancellationToken;

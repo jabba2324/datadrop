@@ -1526,3 +1526,225 @@ fn the_palette_finds_tables_commands_and_files() {
     h.run_steps(2);
     assert!(h.state().palette.is_none());
 }
+
+/// A DynamoDB profile "orders", at an endpoint where nothing answers.
+fn dynamodb_profile(dir: &std::path::Path) {
+    save_profile(
+        dir,
+        Profile {
+            name: "orders".into(),
+            driver: Driver::DynamoDb,
+            aws: Some(datadrop_core::AwsTarget {
+                region: "us-east-1".into(),
+                endpoint: "http://127.0.0.1:9".into(),
+                ..Default::default()
+            }),
+            ..Profile::default()
+        },
+    );
+}
+
+/// The app with the first tab on "orders", showing rows of a DynamoDB table that
+/// had more than the row limit.
+fn dynamodb_rows(dir: &std::path::Path) -> Harness<'static, App> {
+    dynamodb_profile(dir);
+    let mut h = app(dir);
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let sql = r#"SELECT * FROM "orders""#;
+    let doc = &mut h.state_mut().docs[0];
+    doc.profile = Some("orders".into());
+    doc.text = sql.into();
+    doc.output = Some(datadrop_core::QueryOutput {
+        results: vec![datadrop_core::StatementResult {
+            sql: sql.into(),
+            returns_rows: true,
+            columns: vec![
+                datadrop_core::Column {
+                    name: "pk".into(),
+                    type_name: "S".into(),
+                },
+                datadrop_core::Column {
+                    name: "total".into(),
+                    type_name: "N".into(),
+                },
+            ],
+            rows: vec![
+                vec![Some("b".into()), Some("2".into())],
+                vec![Some("a".into()), Some("1".into())],
+            ],
+            truncated: true,
+            rows_affected: 0,
+            elapsed_ms: 1,
+        }],
+        error: None,
+        cancelled: false,
+        in_transaction: false,
+        messages: vec![],
+    });
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn dynamodb_results_sort_where_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dynamodb_rows(dir.path());
+    // PartiQL can't wrap the query to sort it, so the rows shown are sorted.
+    h.get_by_label("total").click();
+    h.run_steps(3);
+    assert!(h.state().docs[0].running.is_none());
+    assert_eq!(h.state().docs[0].grid.sort, Some((1, false)));
+}
+
+#[test]
+fn dynamodb_rows_are_not_copied_as_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dynamodb_rows(dir.path());
+    h.get_by_label("b").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Copy row").click();
+    h.run_steps(2);
+    h.get_by_label("b").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Copy row as INSERT").click();
+    h.step();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t.starts_with("INSERT")));
+    assert!(
+        !copied,
+        "PartiQL writes items as VALUE {{...}}, not VALUES (...)"
+    );
+}
+
+#[test]
+fn dynamodb_json_saves_run_the_query_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dynamodb_rows(dir.path());
+    let out = h.state_mut().docs[0].output.as_mut().unwrap();
+    out.results[0].truncated = false;
+    // The grid has text; the export reads the items again, with their types.
+    let json = dir.path().join("rows.json");
+    h.state_mut().export_result_to(0, 0, json.clone());
+    assert!(h.state().docs[0].exporting.is_some());
+    assert!(!json.exists());
+
+    // CSV is the grid's text either way.
+    let csv = dir.path().join("rows.csv");
+    h.state_mut().docs[0].exporting = None;
+    h.state_mut().export_result_to(0, 0, csv.clone());
+    assert!(h.state().docs[0].exporting.is_none());
+    assert!(csv.exists());
+}
+
+#[test]
+fn dynamodb_schemas_have_no_diagrams_diffs_ddl_or_table_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dynamodb_rows(dir.path());
+    let ctx = h.ctx.clone();
+    // As the menu bar and the command palette do, on the tab's connection.
+    use crate::native_menu::MenuCommand;
+    for cmd in [
+        MenuCommand::NewTable,
+        MenuCommand::Diagram,
+        MenuCommand::Compare,
+        MenuCommand::ShowDdl,
+    ] {
+        h.state_mut().menu_command(&ctx, cmd);
+    }
+    h.run_steps(2);
+    let app = h.state();
+    assert_eq!(app.toasts.len(), 4, "each says why");
+    assert!(app.editor.is_none());
+    assert!(app.diagrams.is_empty());
+    assert!(app.diff.is_none());
+    assert!(app.ddl_tasks.is_empty());
+}
+
+#[test]
+fn dynamodb_explorer_menus_leave_out_schema_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    dynamodb_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let table = datadrop_core::TableModel {
+        name: "items".into(),
+        kind: datadrop_core::TableKind::Table,
+        comment: None,
+        columns: vec![],
+        constraints: vec![],
+        indexes: vec![],
+        triggers: vec![],
+        definition: None,
+    };
+    h.state_mut().browser.show_model(
+        "orders",
+        datadrop_core::SchemaModel {
+            schema: datadrop_core::DYNAMODB_SCHEMA.into(),
+            tables: vec![table],
+            ..Default::default()
+        },
+    );
+    h.get_by_label_contains("orders").click();
+    h.run_steps(3);
+    h.get_by_label_contains(datadrop_core::DYNAMODB_SCHEMA)
+        .click();
+    h.run_steps(3);
+
+    h.get_by_label_contains(datadrop_core::DYNAMODB_SCHEMA)
+        .click_secondary();
+    h.run_steps(2);
+    h.get_by_label_contains("Refresh");
+    for item in [
+        "New table",
+        "Diagram",
+        "Compare with",
+        "Show DDL of everything",
+    ] {
+        assert!(h.query_by_label_contains(item).is_none(), "{item}");
+    }
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+
+    h.get_by_label_contains("items").click_secondary();
+    h.run_steps(2);
+    h.get_by_label_contains("Show rows");
+    for item in ["Show DDL", "Import data"] {
+        assert!(h.query_by_label_contains(item).is_none(), "{item}");
+    }
+}
+
+#[test]
+fn dynamodb_has_no_query_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dynamodb_rows(dir.path());
+    let ctx = h.ctx.clone();
+    // As the shortcuts, the menu bar and the command palette do.
+    for analyze in [false, true] {
+        h.state_mut().explain(&ctx, analyze);
+        assert!(h.state().docs[0].running.is_none(), "analyze: {analyze}");
+    }
+}
+
+#[test]
+fn dynamodb_tabs_leave_out_plans_and_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    sqlite_profile(dir.path());
+    dynamodb_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| a.profiles.len() == 2);
+
+    h.state_mut().new_tab(Some("local".into()));
+    h.run_steps(2);
+    h.get_by_label_contains("Explain");
+    h.get_by_label("Manual");
+
+    h.state_mut().new_tab(Some("orders".into()));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Explain").is_none());
+    assert!(h.query_by_label_contains("Analyze").is_none());
+    assert!(h.query_by_label("Manual").is_none());
+}

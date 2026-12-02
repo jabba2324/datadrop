@@ -13,6 +13,8 @@ path = "src/main.rs"
 [features]
 # DuckDB, compiled in (slow to build; release builds have it).
 duckdb = ["datadrop-core/duckdb"]
+# Amazon DynamoDB (the AWS SDK: many crates; release builds have it).
+dynamodb = ["datadrop-core/dynamodb"]
 
 [dependencies]
 datadrop-core.workspace = true

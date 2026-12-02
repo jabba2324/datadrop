@@ -65,6 +65,17 @@ pub struct Browser {
     models: HashMap<(String, String), Load<Arc<SchemaModel>>>,
 }
 
+#[cfg(test)]
+impl Browser {
+    /// Show `model` as the profile's one schema, as if both had loaded.
+    pub fn show_model(&mut self, profile: &str, model: SchemaModel) {
+        let key = (profile.to_owned(), model.schema.clone());
+        self.schemas
+            .insert(profile.to_owned(), Load::Ready(vec![model.schema.clone()]));
+        self.models.insert(key, Load::Ready(Arc::new(model)));
+    }
+}
+
 pub enum BrowserAction {
     NewTab(String),
     /// Open a tab showing the table's first rows.
@@ -393,32 +404,35 @@ impl Browser {
                         });
                     }
                 });
+        let relational = p.driver.is_relational();
         header.header_response.context_menu(|ui| {
-            if ui.button(format!("{} New table…", icon::PLUS)).clicked() {
+            if relational && ui.button(format!("{} New table…", icon::PLUS)).clicked() {
                 action = Some(BrowserAction::EditTable {
                     profile: p.name.clone(),
                     schema: schema.to_owned(),
                     table: None,
                 });
             }
-            if ui.button(format!("{} Diagram", icon::GRAPH)).clicked() {
+            if relational && ui.button(format!("{} Diagram", icon::GRAPH)).clicked() {
                 action = Some(BrowserAction::Diagram {
                     profile: p.name.clone(),
                     schema: schema.to_owned(),
                 });
             }
-            if ui
-                .button(format!("{} Compare with…", icon::ARROWS_LEFT_RIGHT))
-                .clicked()
+            if relational
+                && ui
+                    .button(format!("{} Compare with…", icon::ARROWS_LEFT_RIGHT))
+                    .clicked()
             {
                 action = Some(BrowserAction::Compare {
                     profile: p.name.clone(),
                     schema: schema.to_owned(),
                 });
             }
-            if ui
-                .button(format!("{} Show DDL of everything", icon::CODE))
-                .clicked()
+            if relational
+                && ui
+                    .button(format!("{} Show DDL of everything", icon::CODE))
+                    .clicked()
             {
                 action = Some(BrowserAction::ShowDdl {
                     profile: p.name.clone(),
@@ -592,7 +606,8 @@ fn table_ui(
         if ui.button(format!("{} Show rows", icon::ROWS)).clicked() {
             action = Some(open());
         }
-        if ui.button(format!("{} Show DDL", icon::CODE)).clicked() {
+        let relational = p.driver.is_relational();
+        if relational && ui.button(format!("{} Show DDL", icon::CODE)).clicked() {
             action = Some(BrowserAction::ShowDdl {
                 profile: p.name.clone(),
                 schema: schema.to_owned(),
@@ -600,7 +615,8 @@ fn table_ui(
                 name: t.name.clone(),
             });
         }
-        if !t.is_view()
+        if relational
+            && !t.is_view()
             && ui
                 .button(format!("{} Import data…", icon::UPLOAD_SIMPLE))
                 .clicked()

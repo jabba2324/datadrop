@@ -312,7 +312,8 @@ enum ProfileCmd {
 
 #[derive(Args, Default)]
 struct ProfileFields {
-    /// postgres, mysql, sqlite or sqlserver (default: from --url, else postgres).
+    /// postgres, mysql, sqlite, sqlserver, clickhouse, duckdb or dynamodb (default:
+    /// from --url, else postgres).
     #[arg(long)]
     driver: Option<Driver>,
     /// A connection URL, e.g. postgres://user@host:5432/db or sqlite:data.db. Its
@@ -358,6 +359,16 @@ struct ProfileFields {
     /// Stop using an SSH tunnel.
     #[arg(long, conflicts_with = "ssh")]
     no_ssh: bool,
+    /// DynamoDB: the AWS profile to sign in with; its credentials and region win over
+    /// the environment's (default: the environment's, else `default`).
+    #[arg(long)]
+    aws_profile: Option<String>,
+    /// DynamoDB: the AWS region (default: the AWS profile's or the environment's).
+    #[arg(long)]
+    region: Option<String>,
+    /// DynamoDB: another endpoint, such as DynamoDB Local's http://localhost:8000.
+    #[arg(long)]
+    endpoint: Option<String>,
     /// Where to keep the passwords: keychain (the OS keychain) or file (the profile
     /// file, as plain text). New profiles use the keychain when there is one.
     #[arg(long)]
@@ -398,6 +409,18 @@ impl ProfileFields {
         }
         if let Some(u) = self.user {
             p.user = u;
+        }
+        if self.aws_profile.is_some() || self.region.is_some() || self.endpoint.is_some() {
+            let aws = p.aws.get_or_insert_with(Default::default);
+            if let Some(v) = self.aws_profile {
+                aws.profile = v;
+            }
+            if let Some(v) = self.region {
+                aws.region = v;
+            }
+            if let Some(v) = self.endpoint {
+                aws.endpoint = v;
+            }
         }
         if let Some(m) = self.ssl_mode {
             p.ssl_mode = m;
@@ -528,6 +551,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             schema,
             format,
         } => {
+            let driver = client.store().get_without_secrets(&profile)?.driver;
+            if !driver.is_relational() {
+                bail!(driver.unsupported("diagrams"));
+            }
             let out = client.execute(Command::Schema { profile, schema }).await?;
             let Output::Schema(m) = out else {
                 bail!("unexpected reply");

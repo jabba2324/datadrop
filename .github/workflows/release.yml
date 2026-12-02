@@ -44,7 +44,7 @@ jobs:
             echo "Tag ${GITHUB_REF_NAME} doesn't match workspace version ${version}" >&2; exit 1; }
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p datadrop-cli -p datadrop-gui --features duckdb
+        run: cargo build --release --locked --target ${{ matrix.target }} -p datadrop-cli -p datadrop-gui --features duckdb,dynamodb
 
       - run: mkdir dist
         shell: bash

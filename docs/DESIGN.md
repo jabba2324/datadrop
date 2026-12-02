@@ -214,6 +214,38 @@ interrupts the connection. The dialect is PostgreSQL's (close enough for highlig
 quoting and `ALTER`); plans come from `EXPLAIN (FORMAT JSON)` and, analyzed, DuckDB's
 profile; the schema model from `duckdb_tables()`, `duckdb_constraints()` and friends.
 
+## DynamoDB
+
+Through the AWS SDK (`crates/core/src/dynamo.rs`, the `dynamodb` feature, off by
+default for its many crates: the release builds turn it on), with rustls on ring like
+the rest of DataDrop rather than the SDK's default aws-lc. A profile names an AWS
+profile, a region and optionally an endpoint (DynamoDB Local); no secrets are stored.
+A named AWS profile supplies its own credentials (keys, SSO, `credential_process`,
+assumed roles) and region, whatever the environment says; without one, the SDK's
+chain looks at the environment first. The region comes from the DataDrop profile,
+then the named AWS profile or the environment, never from EC2's metadata service.
+With an endpoint on this machine and no credentials found, placeholder ones are used,
+which DynamoDB Local accepts; anywhere else the credential chain's own error stands.
+
+Statements are PartiQL, run with `ExecuteStatement`, which pages its results: pages
+are read until the row limit is passed, and Stop drops the request in flight. Items
+have no fixed attributes, so a result's columns are every attribute its items have,
+the table's keys first (from `DescribeTable`, kept per session), then the rest by
+name; a column's type is DynamoDB's (`S`, `N`, `M`…, or `N/S` when items differ).
+Strings, numbers and booleans show as themselves, binary as `0x…` hex, maps and lists
+as JSON, sets as JSON arrays. A DELETE succeeds whether or not its item exists, so
+it runs with `RETURNING ALL OLD *` (unless it has its own `RETURNING`) and counts
+what comes back; INSERT and UPDATE fail unless they change their one item. The
+explorer lists tables under one schema, `tables`; a table's columns are its keys, its
+other declared attributes (index keys), then those seen in a sample of 20 items,
+marked as sampled; its comment is its billing mode and approximate item count.
+Autocompletion reads no items, only `DescribeTable`, as it loads whenever a tab
+opens. Its calls are boxed: the SDK's futures are large, and inline they'd overflow
+the stack of the futures that run every driver. Diffs, the table editor, DDL,
+import, plans, grid edits and transactions don't apply: the core refuses those
+commands, and the CLI and the app refuse diagrams. Auto-commit off is ignored, and
+results are sorted where they are rather than by wrapping the query.
+
 ## Packaging
 
 `packaging/`: the icon (`make-icon.py` draws it with photocraft-cli and writes `icon.png`,
