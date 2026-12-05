@@ -354,8 +354,10 @@ pub fn results_ui(
             .as_ref()
             .filter(|f| f.wrapped == r.sql)
             .and_then(|f| f.order.clone());
-        let sort_on_server = r.truncated || server_order.is_some();
         let filtered = doc.filter.as_ref().is_some_and(|f| f.wrapped == r.sql);
+        let can_filter = filtered || sql::is_query(&r.sql, dialect);
+        // Only a query that can be wrapped is sorted again on the server.
+        let sort_on_server = can_filter && (r.truncated || server_order.is_some());
         // The query as written, before any filter wrapped it.
         let base = doc
             .filter
@@ -368,7 +370,7 @@ pub fn results_ui(
         };
         let grid_ctx = GridContext {
             dialect,
-            can_filter: filtered || sql::is_query(&r.sql, dialect),
+            can_filter,
             source,
         };
         let out = table(
@@ -944,13 +946,16 @@ fn table(
                                         } else {
                                             "row".to_owned()
                                         };
+                                        let partiql = cx.dialect == Dialect::PartiQL;
                                         let insert = ui.add_enabled(
-                                            cx.source.is_some(),
+                                            cx.source.is_some() && !partiql,
                                             egui::Button::new(format!("Copy {some} as INSERT")),
                                         );
-                                        let insert = insert.on_disabled_hover_text(
-                                            "The result isn't from a single table",
-                                        );
+                                        let insert = insert.on_disabled_hover_text(if partiql {
+                                            "DynamoDB items can't be copied as INSERT"
+                                        } else {
+                                            "The result isn't from a single table"
+                                        });
                                         if insert.clicked()
                                             && let Some(t) = &cx.source
                                         {

@@ -19,6 +19,9 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "merged into zbus 6; waiting on accesskit/ashpd" },
     { id = "RUSTSEC-2026-0371", reason = "merged into zbus 6; waiting on accesskit/ashpd" },
     { id = "RUSTSEC-2026-0372", reason = "merged into zbus 6; waiting on accesskit/ashpd" },
+    # chrono: unmaintained, with no release to move to (no vulnerability). Only DuckDB's
+    # arrow crates use it. Remove when arrow drops it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained; only through duckdb's arrow" },
 ]
 
 [licenses]

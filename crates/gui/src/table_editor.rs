@@ -109,6 +109,7 @@ fn split_list(s: &str) -> Vec<String> {
 
 fn common_types(d: Dialect) -> &'static [&'static str] {
     match d {
+        Dialect::PartiQL => &["S", "N", "B"],
         Dialect::Postgres => &[
             "integer",
             "bigint",
@@ -210,6 +211,7 @@ impl TableEditor {
                         Dialect::Sqlite => "INTEGER",
                         Dialect::SqlServer => "bigint",
                         Dialect::ClickHouse => "UInt64",
+                        Dialect::PartiQL => "N",
                     }
                     .into(),
                     primary_key: true,

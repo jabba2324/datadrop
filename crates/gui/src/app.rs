@@ -106,7 +106,7 @@ pub struct App {
     /// Open diagram windows.
     pub diagrams: Vec<DiagramView>,
     /// DDL being read, to open in a new tab: (task, profile, tab name).
-    ddl_tasks: Vec<(Option<Task>, String, String)>,
+    pub(crate) ddl_tasks: Vec<(Option<Task>, String, String)>,
     /// An SSH server to trust (its key isn't known yet), and the task trusting it.
     pub trust: Option<TrustPrompt>,
     trusting: Option<Task>,
@@ -352,7 +352,7 @@ impl App {
     }
 
     /// A menu item picked, in the window's menus or the system menu bar.
-    fn menu_command(&mut self, ctx: &egui::Context, cmd: MenuCommand) {
+    pub(crate) fn menu_command(&mut self, ctx: &egui::Context, cmd: MenuCommand) {
         if self.modal_open() && !cmd.works_over_dialogs() {
             return;
         }
@@ -733,10 +733,13 @@ impl App {
     }
 
     fn dialect_of(&self, profile: Option<&str>) -> Dialect {
+        self.driver_of(profile).into()
+    }
+
+    fn driver_of(&self, profile: Option<&str>) -> Driver {
         profile
             .and_then(|n| self.profiles.iter().find(|p| p.name == n))
             .map_or(Driver::Postgres, |p| p.driver)
-            .into()
     }
 
     /// The tab's connection and the SQL to run: the whole tab, the selection, or the
@@ -782,6 +785,12 @@ impl App {
 
     /// Show the plan for the selection or the statement under the cursor.
     pub fn explain(&mut self, ctx: &egui::Context, analyze: bool) {
+        let driver = self.driver_of(self.docs[self.active].profile.as_deref());
+        if !driver.is_relational() {
+            self.toasts
+                .info(format!("{} has no query plans", driver.label()));
+            return;
+        }
         let Some((profile, sql)) = self.sql_to_run(ctx, false) else {
             return;
         };
@@ -1756,6 +1765,9 @@ impl App {
             ui.add_space(12.0);
 
             let running = self.docs[i].running.is_some();
+            let relational = self
+                .driver_of(self.docs[i].profile.as_deref())
+                .is_relational();
             ui.add_enabled_ui(!running, |ui| {
                 if ui
                     .add(kit::primary(ui, format!("{} Run", icon::PLAY)))
@@ -1777,24 +1789,26 @@ impl App {
                 {
                     self.run(ui.ctx(), true);
                 }
-                if ui
-                    .button(format!("{} Explain", icon::TREE_STRUCTURE))
-                    .on_hover_text(format!(
-                        "Show how the database will run the statement, without running it ({})",
-                        ui.ctx().format_shortcut(&EXPLAIN)
-                    ))
-                    .clicked()
+                if relational
+                    && ui
+                        .button(format!("{} Explain", icon::TREE_STRUCTURE))
+                        .on_hover_text(format!(
+                            "Show how the database will run the statement, without running it ({})",
+                            ui.ctx().format_shortcut(&EXPLAIN)
+                        ))
+                        .clicked()
                 {
                     self.explain(ui.ctx(), false);
                 }
-                if ui
-                    .button(format!("{} Analyze", icon::TIMER))
-                    .on_hover_text(format!(
-                        "Run the statement and time each step ({}). Changes to data are \
+                if relational
+                    && ui
+                        .button(format!("{} Analyze", icon::TIMER))
+                        .on_hover_text(format!(
+                            "Run the statement and time each step ({}). Changes to data are \
                          rolled back.",
-                        ui.ctx().format_shortcut(&ANALYZE)
-                    ))
-                    .clicked()
+                            ui.ctx().format_shortcut(&ANALYZE)
+                        ))
+                        .clicked()
                 {
                     self.explain(ui.ctx(), true);
                 }
@@ -1808,8 +1822,10 @@ impl App {
             {
                 t.cancel();
             }
-            ui.add_space(12.0);
-            self.commit_mode(ui, i);
+            if relational {
+                ui.add_space(12.0);
+                self.commit_mode(ui, i);
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -2043,6 +2059,23 @@ impl App {
     }
 
     fn browser_action(&mut self, action: BrowserAction) {
+        // The menus leave these out where they don't apply; the command palette and
+        // the menu bar act on whatever connection is active.
+        let schema_only = match &action {
+            BrowserAction::EditTable { profile, .. } => Some((profile, "the table editor")),
+            BrowserAction::Diagram { profile, .. } => Some((profile, "diagrams")),
+            BrowserAction::Compare { profile, .. } => Some((profile, "schema diffs")),
+            BrowserAction::ShowDdl { profile, .. } => Some((profile, "DDL")),
+            BrowserAction::Import { profile, .. } => Some((profile, "import")),
+            _ => None,
+        };
+        if let Some((profile, what)) = schema_only {
+            let driver = self.driver_of(Some(profile));
+            if !driver.is_relational() {
+                self.toasts.info(driver.unsupported(what));
+                return;
+            }
+        }
         match action {
             BrowserAction::Add => self.form = Some(ProfileForm::new(self.keychain())),
             BrowserAction::NewTab(p) => {
@@ -2131,12 +2164,7 @@ impl App {
                 schema,
                 table,
             } => {
-                let dialect = self.dialect_of(Some(&profile));
-                let sql = format!(
-                    "SELECT * FROM {}.{} LIMIT 100;",
-                    sql::quote_ident(&schema, dialect),
-                    sql::quote_ident(&table, dialect)
-                );
+                let sql = sql::select_rows(&schema, &table, self.dialect_of(Some(&profile)));
                 let i = self.new_tab(Some(profile));
                 self.docs[i].text = sql.clone();
                 self.docs[i].saved_text = sql;
@@ -2161,6 +2189,11 @@ impl App {
             Some(f) if f.wrapped == r.sql && !f.base.is_empty() => &f.base,
             _ => &r.sql,
         };
+        if dialect == Dialect::PartiQL {
+            d.grid.editability =
+                Editability::ReadOnly("DynamoDB items can't be edited in the grid.".into());
+            return;
+        }
         if dialect == Dialect::ClickHouse {
             d.grid.editability = Editability::ReadOnly(
                 "ClickHouse changes rows with ALTER TABLE … UPDATE / DELETE, not one by one."
@@ -2410,7 +2443,9 @@ impl App {
             sql::first_keyword(&r.sql, dialect).as_deref(),
             Some("SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW")
         );
-        if r.truncated
+        // The grid holds text, so DynamoDB's JSON types need the items read again.
+        let typed = dialect == Dialect::PartiQL && format == ExportFormat::Json;
+        if (r.truncated || typed)
             && is_query
             && let Some(profile) = self.docs[doc].profile.clone()
         {
@@ -2571,12 +2606,7 @@ impl App {
                 let doc = &self.docs[self.active];
                 if !new_tab && doc.text.trim().is_empty() && doc.running.is_none() {
                     // An empty tab shows the rows itself.
-                    let dialect = self.dialect_of(Some(&profile));
-                    let sql = format!(
-                        "SELECT * FROM {}.{} LIMIT 100;",
-                        sql::quote_ident(&schema, dialect),
-                        sql::quote_ident(&name, dialect)
-                    );
+                    let sql = sql::select_rows(&schema, &name, self.dialect_of(Some(&profile)));
                     let i = self.active;
                     self.docs[i].profile = Some(profile);
                     self.docs[i].text = sql;

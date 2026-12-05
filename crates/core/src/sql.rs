@@ -16,6 +16,8 @@ pub enum Dialect {
     /// T-SQL.
     SqlServer,
     ClickHouse,
+    /// DynamoDB's PartiQL.
+    PartiQL,
 }
 
 impl From<Driver> for Dialect {
@@ -28,6 +30,7 @@ impl From<Driver> for Dialect {
             Driver::ClickHouse => Self::ClickHouse,
             // Close enough to PostgreSQL's (quoting, $$ strings, ::casts, ALTER).
             Driver::DuckDb => Self::Postgres,
+            Driver::DynamoDb => Self::PartiQL,
         }
     }
 }
@@ -134,6 +137,11 @@ impl Lexer<'_> {
                     };
                     self.push(kind, start);
                 }
+                b'`' if self.dialect == Dialect::PartiQL => {
+                    // An Ion literal.
+                    self.quoted(b'`', false);
+                    self.push(TokenKind::String, start);
+                }
                 b'`' if self.dialect != Dialect::Postgres => {
                     self.quoted(b'`', false);
                     self.push(TokenKind::QuotedIdentifier, start);
@@ -209,16 +217,17 @@ impl Lexer<'_> {
                         self.push(TokenKind::Operator, start);
                     }
                 }
-                b'?' if self.dialect == Dialect::Mysql => {
+                b'?' if matches!(self.dialect, Dialect::Mysql | Dialect::PartiQL) => {
                     self.i += 1;
                     self.push(TokenKind::Parameter, start);
                 }
                 // :name, for running with values asked for (not PostgreSQL's ::type,
-                // nor ClickHouse's {name:Type}).
-                b':' if self.s[self.i + 1..]
-                    .chars()
-                    .next()
-                    .is_some_and(is_ident_start)
+                // ClickHouse's {name:Type}, nor PartiQL's {'key':value}).
+                b':' if self.dialect != Dialect::PartiQL
+                    && self.s[self.i + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(is_ident_start)
                     && (self.i == 0 || self.b[self.i - 1] != b':')
                     && !self.prev_is_ident_char() =>
                 {
@@ -262,7 +271,11 @@ impl Lexer<'_> {
     /// MySQL needs whitespace (or the end) after `--` for it to be a comment.
     fn line_comment_dash_ok(&self) -> bool {
         match self.dialect {
-            Dialect::Postgres | Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => true,
+            Dialect::Postgres
+            | Dialect::Sqlite
+            | Dialect::SqlServer
+            | Dialect::ClickHouse
+            | Dialect::PartiQL => true,
             Dialect::Mysql => match self.s.get(self.i + 2..) {
                 Some(rest) => rest.chars().next().is_none_or(|c| c.is_whitespace()),
                 None => true,
@@ -840,7 +853,7 @@ pub fn begin(dialect: Dialect) -> &'static str {
     match dialect {
         Dialect::Mysql => "START TRANSACTION",
         Dialect::SqlServer | Dialect::ClickHouse => "BEGIN TRANSACTION",
-        Dialect::Postgres | Dialect::Sqlite => "BEGIN",
+        Dialect::Postgres | Dialect::Sqlite | Dialect::PartiQL => "BEGIN",
     }
 }
 
@@ -875,12 +888,13 @@ pub fn transaction_after(open: bool, statement: &str, dialect: Dialect) -> bool 
 }
 
 /// Whether a statement's rows can be filtered and sorted by wrapping it in
-/// `SELECT * FROM (...)`.
+/// `SELECT * FROM (...)`. PartiQL on DynamoDB has no subqueries.
 pub fn is_query(sql: &str, dialect: Dialect) -> bool {
-    matches!(
-        first_keyword(sql, dialect).as_deref(),
-        Some("SELECT" | "WITH" | "VALUES" | "TABLE")
-    )
+    dialect != Dialect::PartiQL
+        && matches!(
+            first_keyword(sql, dialect).as_deref(),
+            Some("SELECT" | "WITH" | "VALUES" | "TABLE")
+        )
 }
 
 /// `base`'s rows, filtered by a `WHERE` condition and sorted by a column (descending
@@ -906,10 +920,25 @@ pub fn filtered(
     s
 }
 
+/// PartiQL has no LIMIT (the row limit stops reading pages), and `"a"."b"` names an
+/// index, so there it's the table alone.
+pub fn select_rows(schema: &str, table: &str, dialect: Dialect) -> String {
+    if dialect == Dialect::PartiQL {
+        return format!("SELECT * FROM {};", quote_ident(table, dialect));
+    }
+    format!(
+        "SELECT * FROM {}.{} LIMIT 100;",
+        quote_ident(schema, dialect),
+        quote_ident(table, dialect)
+    )
+}
+
 /// Quote an identifier for the dialect: `"a""b"`, `` `a``b` `` or `[a]]b]`.
 pub fn quote_ident(name: &str, dialect: Dialect) -> String {
     match dialect {
-        Dialect::Postgres | Dialect::Sqlite => format!("\"{}\"", name.replace('"', "\"\"")),
+        Dialect::Postgres | Dialect::Sqlite | Dialect::PartiQL => {
+            format!("\"{}\"", name.replace('"', "\"\""))
+        }
         Dialect::Mysql | Dialect::ClickHouse => format!("`{}`", name.replace('`', "``")),
         Dialect::SqlServer => format!("[{}]", name.replace(']', "]]")),
     }
@@ -986,6 +1015,61 @@ mod tests {
                 (Keyword, "int"),
                 (Comment, "/* a /* b */ c */"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_tables_rows() {
+        assert_eq!(
+            select_rows("public", "Orders", Postgres),
+            r#"SELECT * FROM "public"."Orders" LIMIT 100;"#
+        );
+        assert_eq!(
+            select_rows("tables", "orders-2026", PartiQL),
+            r#"SELECT * FROM "orders-2026";"#
+        );
+    }
+
+    #[test]
+    fn partiql_specials() {
+        use TokenKind::*;
+        let sql = r#"SELECT "a-b" FROM "t"."i" WHERE pk = ? AND doc = `{a: 1}` -- c"#;
+        assert_eq!(
+            kinds(sql, PartiQL),
+            [
+                (Keyword, "SELECT"),
+                (QuotedIdentifier, r#""a-b""#),
+                (Keyword, "FROM"),
+                (QuotedIdentifier, r#""t""#),
+                (Punctuation, "."),
+                (QuotedIdentifier, r#""i""#),
+                (Keyword, "WHERE"),
+                (Identifier, "pk"),
+                (Operator, "="),
+                (Parameter, "?"),
+                (Keyword, "AND"),
+                (Identifier, "doc"),
+                (Operator, "="),
+                (String, "`{a: 1}`"),
+                (Comment, "-- c"),
+            ]
+        );
+        assert!(!is_query("SELECT * FROM t", PartiQL));
+
+        // Only `?` is a placeholder: `:` is how map literals pair keys and values.
+        let sql = "INSERT INTO t VALUE {'pk':'c','ok':true,'n':null} -- ?";
+        let found: Vec<&str> = kinds(sql, PartiQL)
+            .into_iter()
+            .filter(|(k, _)| *k == Parameter)
+            .map(|(_, t)| t)
+            .collect();
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(
+            crate::params::parameters("SELECT * FROM t WHERE pk = ? AND n = :n", PartiQL)
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["?1"]
         );
     }
 
