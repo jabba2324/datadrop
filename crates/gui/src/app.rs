@@ -2168,7 +2168,7 @@ impl App {
                 let i = self.new_tab(Some(profile));
                 self.docs[i].text = sql.clone();
                 self.docs[i].saved_text = sql;
-                self.run_whole(i);
+                self.show_rows(i);
             }
         }
     }
@@ -2509,8 +2509,7 @@ impl App {
         }
     }
 
-    /// Run a tab's `sql::select_rows`.
-    fn run_whole(&mut self, i: usize) {
+    fn show_rows(&mut self, i: usize) {
         let doc = &mut self.docs[i];
         doc.ran = Some((0, doc.text.clone()));
         let Some(profile) = doc.profile.clone() else {
@@ -2611,7 +2610,7 @@ impl App {
                     let i = self.active;
                     self.docs[i].profile = Some(profile);
                     self.docs[i].text = sql;
-                    self.run_whole(i);
+                    self.show_rows(i);
                 } else {
                     self.browser_action(BrowserAction::OpenTable {
                         profile,

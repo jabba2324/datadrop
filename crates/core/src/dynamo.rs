@@ -37,8 +37,7 @@ type Item = HashMap<String, AttributeValue>;
 
 const SAMPLE_ITEMS: i32 = 20;
 
-/// How long a table's keys are trusted before they're looked up again, in case the
-/// table has been recreated with others.
+/// Keys are looked up again after this, in case the table has been recreated.
 const KEYS_FOR: Duration = Duration::from_secs(60);
 
 /// An account and region to send requests to.
@@ -272,7 +271,6 @@ impl DynServer {
             .collect())
     }
 
-    /// One DescribeTable for each table, and no items read.
     pub async fn catalog(&self, schema: &str) -> Result<Vec<CatalogTable>> {
         let names = self.tables().await?;
         let tables = futures::stream::iter(names)
@@ -291,8 +289,7 @@ impl DynServer {
         Ok(tables)
     }
 
-    /// As the first request, this also fetches the credentials, which can run a
-    /// process or an SSO sign-in, so it gives up after a while.
+    /// The first request fetches credentials, which can hang, so it has a timeout.
     pub async fn reachable(&self) -> Result<()> {
         let request = self.client.list_tables().limit(1).send();
         tokio::time::timeout(CONNECT_TIMEOUT * 2, request)
@@ -479,7 +476,7 @@ impl DynConn {
 
     /// Run `sql`, reading pages until there are more than `limit` items or no more
     /// pages. Returns the items and whether more remain. A query's pages stop at the
-    /// items still wanted; otherwise each reads up to 1 MB of the table.
+    /// items still wanted.
     async fn items(&mut self, sql: &str, limit: usize, query: bool) -> Result<(Vec<Item>, bool)> {
         let mut items = vec![];
         let mut token: Option<String> = None;

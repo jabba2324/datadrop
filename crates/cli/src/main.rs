@@ -384,7 +384,7 @@ impl ProfileFields {
         {
             p.driver = d;
         }
-        // Into or out of DynamoDB: the other kind of driver's fields would be refused.
+        // Fields the new driver can't use would fail validation.
         if p.driver.is_aws() != was_aws {
             if p.driver.is_aws() {
                 p.url = None;
