@@ -14,6 +14,9 @@ datadrop profile add notes --driver sqlite --database ./notes.db --create-if-mis
 datadrop profile add erp --url sqlserver://sa@erp.example.com:1433/sales --ask-password
 datadrop profile add logs --url clickhouse://default@ch.example.com:8443/logs --ssl-mode require
 datadrop profile add lake --driver duckdb --database ./lake.duckdb --create-if-missing
+# DynamoDB: credentials come from the AWS profile (SSO included) or the environment
+datadrop profile add orders --driver dynamodb --aws-profile work --region eu-west-2
+datadrop profile add local-ddb --driver dynamodb --region us-east-1 --endpoint http://localhost:8000
 datadrop profile list
 datadrop profile test shop
 

@@ -19,6 +19,10 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "merged into zbus 6; waiting on accesskit/ashpd" },
     { id = "RUSTSEC-2026-0371", reason = "merged into zbus 6; waiting on accesskit/ashpd" },
     { id = "RUSTSEC-2026-0372", reason = "merged into zbus 6; waiting on accesskit/ashpd" },
+    # chrono: unmaintained, with no release to move to (no vulnerability). DuckDB's
+    # arrow crates use it, and so does russh-util, though only on wasm32 (which
+    # cargo-deny still checks, as no targets are set). Remove when both drop it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained; through duckdb's arrow and russh-util (wasm32 only)" },
 ]
 
 [licenses]
