@@ -693,6 +693,19 @@ impl Client {
             let result = match outcome {
                 Some(Err(CoreError::Cancelled)) | None => {
                     stop_and_settle(&mut guard).await;
+                    // DynamoDB is only stopped from waiting: a request it already has
+                    // still runs.
+                    if profile.driver.is_aws()
+                        && sql::first_keyword(text, dialect).as_deref() != Some("SELECT")
+                    {
+                        out.messages.push(ServerMessage {
+                            statement: index,
+                            severity: "WARNING".into(),
+                            text: "Stopping doesn't undo a write DynamoDB already had: check \
+                                   whether it was applied."
+                                .into(),
+                        });
+                    }
                     out.cancelled = true;
                     out.error = Some(StatementError::new(
                         index,

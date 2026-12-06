@@ -82,3 +82,46 @@ fn the_aws_flags_are_saved_and_kept() {
     );
     assert!(!refused.status.success());
 }
+
+#[test]
+fn a_profile_moves_into_and_out_of_dynamodb() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = datadrop(home.path(), args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    run(&[
+        "profile",
+        "add",
+        "x",
+        "--driver",
+        "postgres",
+        "--host",
+        "db",
+        "--port",
+        "5432",
+        "--user",
+        "app",
+        "--database",
+        "shop",
+        "--passwords",
+        "file",
+    ]);
+    run(&[
+        "profile",
+        "edit",
+        "x",
+        "--driver",
+        "dynamodb",
+        "--region",
+        "eu-west-2",
+    ]);
+    run(&[
+        "profile", "edit", "x", "--driver", "postgres", "--host", "db",
+    ]);
+    let shown = datadrop(home.path(), &["--json", "profile", "show", "x"]);
+    let v: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(v["profile"]["driver"], "postgres");
+    assert_eq!(v["profile"]["host"], "db");
+    assert!(v["profile"]["aws"].is_null(), "{v}");
+}

@@ -920,14 +920,17 @@ pub fn filtered(
     s
 }
 
-/// PartiQL has no LIMIT (the row limit stops reading pages), and `"a"."b"` names an
-/// index, so there it's the table alone.
+/// How many rows [`select_rows`] shows.
+pub const SHOW_ROWS: usize = 100;
+
+/// PartiQL has no LIMIT, so it's run with a row limit of [`SHOW_ROWS`] instead; and
+/// `"a"."b"` names an index, so there it's the table alone.
 pub fn select_rows(schema: &str, table: &str, dialect: Dialect) -> String {
     if dialect == Dialect::PartiQL {
         return format!("SELECT * FROM {};", quote_ident(table, dialect));
     }
     format!(
-        "SELECT * FROM {}.{} LIMIT 100;",
+        "SELECT * FROM {}.{} LIMIT {SHOW_ROWS};",
         quote_ident(schema, dialect),
         quote_ident(table, dialect)
     )

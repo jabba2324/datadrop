@@ -2509,6 +2509,7 @@ impl App {
         }
     }
 
+    /// Run a tab's `sql::select_rows`.
     fn run_whole(&mut self, i: usize) {
         let doc = &mut self.docs[i];
         doc.ran = Some((0, doc.text.clone()));
@@ -2519,7 +2520,7 @@ impl App {
             profile,
             sql: doc.text.clone(),
             session: Some(doc.session()),
-            max_rows: Some(self.settings.max_rows),
+            max_rows: Some(self.settings.max_rows.min(sql::SHOW_ROWS)),
             autocommit: Some(!doc.manual_commit),
         }));
         doc.run_started = Some(Instant::now());

@@ -4,16 +4,21 @@
 //! by name.
 
 use std::collections::{BTreeSet, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aws_config::BehaviorVersion;
-use aws_config::environment::EnvironmentVariableRegionProvider;
+use aws_config::environment::{
+    EnvironmentVariableCredentialsProvider, EnvironmentVariableRegionProvider,
+};
+use aws_config::meta::credentials::CredentialsProviderChain;
 use aws_config::meta::region::RegionProviderChain;
 use aws_config::profile::{ProfileFileCredentialsProvider, ProfileFileRegionProvider};
 use aws_config::provider_config::ProviderConfig;
 use aws_config::timeout::TimeoutConfig;
 use aws_sdk_dynamodb::Client;
-use aws_sdk_dynamodb::config::{Credentials, ProvideCredentials, Region};
+use aws_sdk_dynamodb::config::{
+    Credentials, ProvideCredentials, Region, SharedCredentialsProvider,
+};
 use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_dynamodb::types::{
     AttributeValue, BillingMode, KeySchemaElement, KeyType, TableDescription,
@@ -32,6 +37,10 @@ type Item = HashMap<String, AttributeValue>;
 
 const SAMPLE_ITEMS: i32 = 20;
 
+/// How long a table's keys are trusted before they're looked up again, in case the
+/// table has been recreated with others.
+const KEYS_FOR: Duration = Duration::from_secs(60);
+
 /// An account and region to send requests to.
 #[derive(Clone)]
 pub struct DynServer {
@@ -40,8 +49,8 @@ pub struct DynServer {
 
 pub struct DynConn {
     server: DynServer,
-    /// Each table's key attributes, partition key first, as they're looked up.
-    keys: HashMap<String, Vec<String>>,
+    /// Each table's key attributes, partition key first, with the time of the lookup.
+    keys: HashMap<String, (Instant, Vec<String>)>,
     /// What the last request has to say besides its results, as (severity, text).
     messages: Vec<(String, String)>,
 }
@@ -111,17 +120,17 @@ impl DynServer {
             Region::new(aws.region.clone())
         };
         loader = loader.region(region.clone());
+        let conf = ProviderConfig::without_region()
+            .with_http_client(http)
+            .with_region(Some(region));
+        let mut from_file = ProfileFileCredentialsProvider::builder().configure(&conf);
+        if named {
+            from_file = from_file.profile_name(&aws.profile);
+        }
+        let from_file = SharedCredentialsProvider::new(from_file.build());
         if named {
             // Its own credentials: the SDK's chain would take the environment's first.
-            let conf = ProviderConfig::without_region()
-                .with_http_client(http)
-                .with_region(Some(region));
-            loader = loader.credentials_provider(
-                ProfileFileCredentialsProvider::builder()
-                    .configure(&conf)
-                    .profile_name(&aws.profile)
-                    .build(),
-            );
+            loader = loader.credentials_provider(from_file.clone());
         }
         if !aws.endpoint.is_empty() {
             loader = loader.endpoint_url(&aws.endpoint);
@@ -129,16 +138,31 @@ impl DynServer {
         let shared = loader.load().await;
         let mut config = aws_sdk_dynamodb::config::Builder::from(&shared);
         // DynamoDB Local takes any credentials; elsewhere the chain's error stands.
+        // Not the SDK's whole chain here: off EC2 its metadata service takes seconds
+        // to time out.
         if is_local(&aws.endpoint) {
-            let found = match shared.credentials_provider() {
-                Some(c) => c.provide_credentials().await.is_ok(),
-                None => false,
+            let own = if named {
+                from_file
+            } else {
+                SharedCredentialsProvider::new(
+                    CredentialsProviderChain::first_try(
+                        "Environment",
+                        EnvironmentVariableCredentialsProvider::new(),
+                    )
+                    .or_else("Profile", from_file),
+                )
             };
-            if !found {
-                config = config.credentials_provider(Credentials::new(
+            let found = matches!(
+                tokio::time::timeout(CONNECT_TIMEOUT, own.provide_credentials()).await,
+                Ok(Ok(_))
+            );
+            config = config.credentials_provider(if found {
+                own
+            } else {
+                SharedCredentialsProvider::new(Credentials::new(
                     "local", "local", None, None, "datadrop",
-                ));
-            }
+                ))
+            });
         }
         Ok(Self {
             client: Client::from_conf(config.build()),
@@ -248,7 +272,7 @@ impl DynServer {
             .collect())
     }
 
-    /// No items are read: this runs whenever a tab opens on the connection.
+    /// One DescribeTable for each table, and no items read.
     pub async fn catalog(&self, schema: &str) -> Result<Vec<CatalogTable>> {
         let names = self.tables().await?;
         let tables = futures::stream::iter(names)
@@ -267,12 +291,13 @@ impl DynServer {
         Ok(tables)
     }
 
+    /// As the first request, this also fetches the credentials, which can run a
+    /// process or an SSO sign-in, so it gives up after a while.
     pub async fn reachable(&self) -> Result<()> {
-        self.client
-            .list_tables()
-            .limit(1)
-            .send()
+        let request = self.client.list_tables().limit(1).send();
+        tokio::time::timeout(CONNECT_TIMEOUT * 2, request)
             .await
+            .map_err(|_| CoreError::Database("timed out reaching DynamoDB".into()))?
             .map_err(sdk_error)?;
         Ok(())
     }
@@ -416,9 +441,7 @@ fn key_text(keys: &[String]) -> String {
 impl DynConn {
     pub async fn connect(p: &Profile) -> Result<DynConn> {
         let server = DynServer::new(p).await?;
-        tokio::time::timeout(CONNECT_TIMEOUT * 2, server.reachable())
-            .await
-            .map_err(|_| CoreError::Database("timed out reaching DynamoDB".into()))??;
+        server.reachable().await?;
         Ok(DynConn {
             server,
             keys: HashMap::new(),
@@ -427,12 +450,15 @@ impl DynConn {
     }
 
     async fn keys_of(&mut self, table: &str) -> Vec<String> {
-        if let Some(k) = self.keys.get(table) {
+        if let Some((at, k)) = self.keys.get(table)
+            && at.elapsed() < KEYS_FOR
+        {
             return k.clone();
         }
         match self.server.keys(table).await {
             Ok(keys) => {
-                self.keys.insert(table.to_owned(), keys.clone());
+                self.keys
+                    .insert(table.to_owned(), (Instant::now(), keys.clone()));
                 keys
             }
             Err(e) => {
@@ -452,16 +478,19 @@ impl DynConn {
     }
 
     /// Run `sql`, reading pages until there are more than `limit` items or no more
-    /// pages. Returns the items and whether more remain.
-    async fn items(&mut self, sql: &str, limit: usize) -> Result<(Vec<Item>, bool)> {
+    /// pages. Returns the items and whether more remain. A query's pages stop at the
+    /// items still wanted; otherwise each reads up to 1 MB of the table.
+    async fn items(&mut self, sql: &str, limit: usize, query: bool) -> Result<(Vec<Item>, bool)> {
         let mut items = vec![];
         let mut token: Option<String> = None;
         loop {
+            let wanted = limit.saturating_add(1) - items.len();
             let page = self
                 .server
                 .client
                 .execute_statement()
                 .statement(sql)
+                .set_limit(query.then(|| i32::try_from(wanted).ok()).flatten())
                 .set_next_token(token)
                 .send()
                 .await
@@ -484,14 +513,14 @@ impl DynConn {
         let first = crate::sql::first_keyword(sql, Dialect::PartiQL);
         // A DELETE succeeds whether or not its item exists; the items it returns
         // say which.
-        if first.as_deref() == Some("DELETE") && !has_word(sql, "RETURNING") {
+        if first.as_deref() == Some("DELETE") && !has_returning(sql) {
             let (deleted, _) = self
-                .items(&format!("{sql}\nRETURNING ALL OLD *"), usize::MAX)
+                .items(&format!("{sql}\nRETURNING ALL OLD *"), usize::MAX, false)
                 .await?;
             return Ok(Produced::Deleted(deleted.len() as u64));
         }
         let query = first.as_deref() == Some("SELECT");
-        let (items, truncated) = self.items(sql, max_rows).await?;
+        let (items, truncated) = self.items(sql, max_rows, query).await?;
         let keys = match select_table(sql) {
             Some(t) if query => self.keys_of(&t).await,
             _ => vec![],
@@ -611,10 +640,15 @@ fn significant_tokens(sql: &str) -> Vec<Token> {
         .collect()
 }
 
-fn has_word(sql: &str, word: &str) -> bool {
-    significant_tokens(sql).iter().any(|t| {
-        matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier)
-            && sql[t.range.clone()].eq_ignore_ascii_case(word)
+/// Whether a statement has a `RETURNING ALL|MODIFIED OLD|NEW *` clause. The word
+/// alone isn't enough: it can be an attribute's name.
+fn has_returning(sql: &str) -> bool {
+    let word = |t: &Token| &sql[t.range.clone()];
+    significant_tokens(sql).windows(2).any(|w| {
+        word(&w[0]).eq_ignore_ascii_case("RETURNING")
+            && ["ALL", "MODIFIED"]
+                .iter()
+                .any(|k| word(&w[1]).eq_ignore_ascii_case(k))
     })
 }
 
@@ -900,6 +934,20 @@ mod tests {
         assert_eq!(select_table("UPDATE t SET a = 1 WHERE pk = 'x'"), None);
         assert!(selects_everything("select * from t"));
         assert!(!selects_everything("SELECT a, * FROM t"));
+    }
+
+    #[test]
+    fn a_returning_clause_not_an_attribute_named_returning() {
+        assert!(has_returning(
+            "DELETE FROM t WHERE pk = 'a' RETURNING ALL OLD *"
+        ));
+        assert!(has_returning(
+            "delete from t where pk = 'a' returning modified old *"
+        ));
+        assert!(!has_returning(
+            "DELETE FROM t WHERE pk = 'missing' AND returning = 1"
+        ));
+        assert!(!has_returning(r#"DELETE FROM t WHERE "returning" = 'ALL'"#));
     }
 
     #[test]

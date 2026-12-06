@@ -377,16 +377,29 @@ struct ProfileFields {
 
 impl ProfileFields {
     fn apply(self, p: &mut Profile) -> Result<()> {
-        if let Some(url) = self.url {
-            if self.driver.is_none()
-                && let Some(d) = Driver::from_url(&url)
-            {
-                p.driver = d;
-            }
-            p.url = Some(url);
-        }
-        if let Some(d) = self.driver {
+        let was_aws = p.driver.is_aws();
+        if let Some(d) = self
+            .driver
+            .or_else(|| self.url.as_deref().and_then(Driver::from_url))
+        {
             p.driver = d;
+        }
+        // Into or out of DynamoDB: the other kind of driver's fields would be refused.
+        if p.driver.is_aws() != was_aws {
+            if p.driver.is_aws() {
+                p.url = None;
+                p.host.clear();
+                p.port = None;
+                p.user.clear();
+                p.database.clear();
+                p.password = None;
+                p.ssh = None;
+            } else {
+                p.aws = None;
+            }
+        }
+        if let Some(url) = self.url {
+            p.url = Some(url);
         }
         if let Some(h) = self.host {
             p.host = h;
