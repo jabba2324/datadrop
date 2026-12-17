@@ -1359,19 +1359,74 @@ fn messages_show_the_error_and_what_ran() {
     assert!(h.query_by_label_contains("1 error").is_none());
 }
 
-/// Click `item` in the open menu; what it copied.
-fn copied(h: &mut Harness<'static, App>, item: &str) -> String {
-    h.get_by_label(item).click();
-    h.step();
-    h.output()
-        .platform_output
-        .commands
-        .iter()
-        .find_map(|c| match c {
-            egui::OutputCommand::CopyText(t) => Some(t.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("{item} copied nothing"))
+/// Run frames until `label` is on screen.
+fn shown(h: &mut Harness<'static, App>, label: &str) {
+    for _ in 0..200 {
+        if h.query_by_label(label).is_some() {
+            return;
+        }
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {label:?} to be shown");
+}
+
+/// Right-click the cell showing `cell` and click `item` in its menu. The menu is
+/// waited for, and the right-click tried again if it didn't open one (a slow
+/// runner can still be laying out the grid).
+fn menu_item(h: &mut Harness<'static, App>, cell: &str, item: &str) {
+    for _ in 0..5 {
+        shown(h, cell);
+        h.run_steps(2);
+        h.get_by_label(cell).click_secondary();
+        for _ in 0..20 {
+            h.run_steps(1);
+            if h.query_by_label(item).is_some() {
+                // A new menu's first frame only sizes it, and takes no clicks.
+                h.run_steps(2);
+                h.get_by_label(item).click();
+                return;
+            }
+        }
+        // No menu: let go of anything that did open and try again.
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+    }
+    panic!("right-clicking {cell:?} never showed {item:?}");
+}
+
+/// Click `item` in `cell`'s menu; what it copied.
+fn copied(h: &mut Harness<'static, App>, cell: &str, item: &str) -> String {
+    menu_item(h, cell, item);
+    for _ in 0..10 {
+        h.step();
+        let text = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            });
+        if let Some(t) = text {
+            // Let the menu close before the next one.
+            h.run_steps(2);
+            return t;
+        }
+    }
+    panic!("{item} copied nothing")
+}
+
+/// Run frames until the tab's last run has finished with `rows` rows.
+fn rows_shown(h: &mut Harness<'static, App>, rows: usize) {
+    until(h, &format!("{rows} rows"), |a| {
+        a.docs[0].running.is_none()
+            && a.docs[0]
+                .output
+                .as_ref()
+                .is_some_and(|o| o.results.first().is_some_and(|r| r.rows.len() == rows))
+    });
 }
 
 #[test]
@@ -1386,24 +1441,18 @@ fn the_cell_menu_copies_and_filters() {
          insert into fruit values (1, 'lemon', 'sour, yellow'), (2, 'lime', NULL), (3, 'fig', 'it''s sweet')",
     );
     run_tab(&mut h, "select * from fruit");
-    h.run_steps(3);
+    rows_shown(&mut h, 3);
 
-    h.get_by_label("lemon").click_secondary();
-    h.run_steps(2);
     assert_eq!(
-        copied(&mut h, "Copy row as INSERT"),
+        copied(&mut h, "lemon", "Copy row as INSERT"),
         "INSERT INTO fruit (id, name, note) VALUES ('1', 'lemon', 'sour, yellow');"
     );
-    h.run_steps(2);
-    h.get_by_label("lemon").click_secondary();
-    h.run_steps(2);
     assert_eq!(
-        copied(&mut h, "Copy row as CSV"),
+        copied(&mut h, "lemon", "Copy row as CSV"),
         "id,name,note\r\n1,lemon,\"sour, yellow\"\r\n"
     );
 
     // Pick rows 1 and 3 by their numbers: the menu acts on both.
-    h.run_steps(2);
     // The row number comes before the id cell with the same text.
     h.get_all_by_label("1").next().unwrap().click();
     h.run_steps(1);
@@ -1413,38 +1462,18 @@ fn the_cell_menu_copies_and_filters() {
         .click_modifiers(egui::Modifiers::COMMAND);
     h.run_steps(2);
     assert_eq!(h.state().docs[0].grid.selected.len(), 2);
-    h.get_by_label("fig").click_secondary();
-    h.run_steps(2);
     assert_eq!(
-        copied(&mut h, "Copy 2 rows as INSERT"),
+        copied(&mut h, "fig", "Copy 2 rows as INSERT"),
         "INSERT INTO fruit (id, name, note) VALUES ('1', 'lemon', 'sour, yellow');\n\
          INSERT INTO fruit (id, name, note) VALUES ('3', 'fig', 'it''s sweet');"
     );
 
     // Filter on a value: the query runs again with it.
-    h.run_steps(2);
-    h.get_by_label("lime").click_secondary();
-    h.run_steps(2);
-    h.get_by_label("Filter: name <> 'lime'").click();
-    until(&mut h, "the filtered rows", |a| {
-        a.docs[0].running.is_none()
-            && a.docs[0]
-                .output
-                .as_ref()
-                .is_some_and(|o| o.results[0].rows.len() == 2)
-    });
+    menu_item(&mut h, "lime", "Filter: name <> 'lime'");
+    rows_shown(&mut h, 2);
     // And again, on top of that one.
-    h.run_steps(2);
-    h.get_by_label("sour, yellow").click_secondary();
-    h.run_steps(2);
-    h.get_by_label("Filter: note = 'sour, yellow'").click();
-    until(&mut h, "one row", |a| {
-        a.docs[0].running.is_none()
-            && a.docs[0]
-                .output
-                .as_ref()
-                .is_some_and(|o| o.results[0].rows.len() == 1)
-    });
+    menu_item(&mut h, "sour, yellow", "Filter: note = 'sour, yellow'");
+    rows_shown(&mut h, 1);
     assert_eq!(
         h.state().docs[0].filter.as_ref().unwrap().applied,
         "(name <> 'lime') AND note = 'sour, yellow'"
