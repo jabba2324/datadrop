@@ -172,9 +172,10 @@ impl SchemaModel {
     }
 }
 
-/// `"schema"."name"`, or just `"name"` for SQLite's main database.
+/// `"schema"."name"`, or just `"name"` for SQLite's main database and DynamoDB
+/// (where `"table"."index"` names an index).
 pub fn qualified(schema: &str, name: &str, dialect: Dialect) -> String {
-    if dialect == Dialect::Sqlite && schema == "main" {
+    if (dialect == Dialect::Sqlite && schema == "main") || dialect == Dialect::PartiQL {
         quote_ident(name, dialect)
     } else {
         format!(
@@ -554,6 +555,12 @@ pub async fn load(pool: &MetaPool, schema: &str) -> Result<SchemaModel> {
         Driver::SqlServer => load_sqlserver(pool, schema).await,
         Driver::ClickHouse => load_clickhouse(pool, schema).await,
         Driver::DuckDb => load_duckdb(pool, schema).await,
+        #[cfg(feature = "dynamodb")]
+        Driver::DynamoDb => Box::pin(pool.dynamo().await?.model(schema)).await,
+        #[cfg(not(feature = "dynamodb"))]
+        Driver::DynamoDb => Err(CoreError::Invalid(
+            "this DataDrop was built without DynamoDB support".into(),
+        )),
     }
 }
 

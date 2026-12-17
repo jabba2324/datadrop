@@ -55,6 +55,7 @@ pub fn driver_style(driver: Driver, dark: bool) -> (Color32, &'static str) {
         Driver::SqlServer => (0xE0525A, 0xC23A42, "Ms"),
         Driver::ClickHouse => (0xE7C53A, 0x9A7B00, "Ch"),
         Driver::DuckDb => (0xF2C94C, 0x9A7300, "Dk"),
+        Driver::DynamoDb => (0x9B7BF7, 0x6B48D9, "Dy"),
     };
     let hex = if dark { hex } else { light_hex };
     (

@@ -339,7 +339,8 @@ fn alter_column(m: &mut Migration, table: &str, b: &ColumnModel, c: &ColumnModel
                 ));
             }
         }
-        Dialect::Postgres => {
+        // PartiQL never gets here: DynamoDB schemas aren't compared.
+        Dialect::Postgres | Dialect::PartiQL => {
             if b.generated != c.generated {
                 m.push(format!("ALTER TABLE {table} DROP COLUMN {col}"));
                 m.push(format!(

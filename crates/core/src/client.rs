@@ -124,6 +124,14 @@ impl Client {
         cmd: Command,
         cancel: &CancellationToken,
     ) -> Result<Output> {
+        if let Some((profiles, what)) = cmd.relational_only() {
+            for name in profiles {
+                let driver = self.store.get_without_secrets(name)?.driver;
+                if !driver.is_relational() {
+                    return Err(CoreError::Invalid(driver.unsupported(what)));
+                }
+            }
+        }
         match cmd {
             Command::ProfileList => Ok(Output::Profiles {
                 profiles: self.store.list()?.iter().map(Profile::summary).collect(),
@@ -633,12 +641,13 @@ impl Client {
 
         let mut out = QueryOutput::default();
         // Auto-commit off: everything runs in a transaction, begun here when needed.
-        let manual = session.as_ref().is_some_and(|s| {
-            self.manual_commit
-                .lock()
-                .expect("manual_commit")
-                .contains(s)
-        });
+        let manual = profile.driver.is_relational()
+            && session.as_ref().is_some_and(|s| {
+                self.manual_commit
+                    .lock()
+                    .expect("manual_commit")
+                    .contains(s)
+            });
         if manual {
             let live = guard.as_mut().expect("connected above");
             let first = sql::first_keyword(&sql[statements[0].clone()], dialect);
@@ -684,6 +693,19 @@ impl Client {
             let result = match outcome {
                 Some(Err(CoreError::Cancelled)) | None => {
                     stop_and_settle(&mut guard).await;
+                    // DynamoDB is only stopped from waiting: a request it already has
+                    // still runs.
+                    if profile.driver.is_aws()
+                        && sql::first_keyword(text, dialect).as_deref() != Some("SELECT")
+                    {
+                        out.messages.push(ServerMessage {
+                            statement: index,
+                            severity: "WARNING".into(),
+                            text: "Stopping doesn't undo a write DynamoDB already had: check \
+                                   whether it was applied."
+                                .into(),
+                        });
+                    }
                     out.cancelled = true;
                     out.error = Some(StatementError::new(
                         index,
@@ -1047,7 +1069,7 @@ impl Client {
 async fn stop_and_settle(guard: &mut Option<Session>) {
     let Some(live) = guard.as_mut() else { return };
     let cancelled = live.cancel_running().await;
-    let settle = tokio::time::timeout(Duration::from_secs(5), live.run("SELECT 1", 1)).await;
+    let settle = tokio::time::timeout(Duration::from_secs(5), live.settle()).await;
     if cancelled.is_err() || !matches!(settle, Ok(Ok(_))) {
         guard.take();
     } else {

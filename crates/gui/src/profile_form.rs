@@ -1,8 +1,8 @@
 //! Adding or editing a connection profile.
 
 use datadrop_core::{
-    Command, CoreError, Driver, Keychain, Output, PasswordStorage, Profile, SshAuth, SshTunnel,
-    SslMode,
+    AwsTarget, Command, CoreError, Driver, Keychain, Output, PasswordStorage, Profile, SshAuth,
+    SshTunnel, SslMode,
 };
 use egui::RichText;
 use egui_phosphor::regular as icon;
@@ -38,6 +38,9 @@ pub struct ProfileForm {
     pub ssh_key: String,
     pub ssh_passphrase: String,
     pub passwords: PasswordStorage,
+    pub aws_profile: String,
+    pub aws_region: String,
+    pub aws_endpoint: String,
     /// Whether the keychain can be used (and why not).
     keychain: Result<(), String>,
     show_password: bool,
@@ -174,6 +177,17 @@ impl ProfileForm {
                 _ => String::new(),
             },
             passwords: p.passwords,
+            aws_profile: p
+                .aws
+                .as_ref()
+                .map(|a| a.profile.clone())
+                .unwrap_or_default(),
+            aws_region: p.aws.as_ref().map(|a| a.region.clone()).unwrap_or_default(),
+            aws_endpoint: p
+                .aws
+                .as_ref()
+                .map(|a| a.endpoint.clone())
+                .unwrap_or_default(),
             keychain: Ok(()),
             show_password: false,
             test: None,
@@ -188,6 +202,20 @@ impl ProfileForm {
     }
 
     pub fn build(&self) -> Result<Profile, String> {
+        if self.driver.is_aws() {
+            let p = Profile {
+                name: self.name.trim().to_owned(),
+                driver: self.driver,
+                aws: Some(AwsTarget {
+                    profile: self.aws_profile.trim().to_owned(),
+                    region: self.aws_region.trim().to_owned(),
+                    endpoint: self.aws_endpoint.trim().to_owned(),
+                }),
+                ..Profile::default()
+            };
+            p.validate().map_err(|e| e.to_string())?;
+            return Ok(p);
+        }
         if self.driver.is_file() {
             let p = Profile {
                 name: self.name.trim().to_owned(),
@@ -360,7 +388,12 @@ impl ProfileForm {
                             ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
                         }
                         ui.add_space(6.0);
-                        if !self.driver.is_file() {
+                        if self.driver.is_aws() {
+                            ui.weak(
+                                "Credentials come from the AWS profile or the environment \
+                                 (including SSO); none are saved here.",
+                            );
+                        } else if !self.driver.is_file() {
                             ui.weak(
                 "Passwords are saved as plain text in your profile files (~/.datadrop/profiles), \
                  readable only by your user account.",
@@ -493,6 +526,22 @@ impl ProfileForm {
                     self.file_fields(ui);
                     return;
                 }
+                if self.driver.is_aws() {
+                    wide(ui, "AWS profile", &mut self.aws_profile, "default");
+                    wide(
+                        ui,
+                        "Region",
+                        &mut self.aws_region,
+                        "the profile's, e.g. eu-west-2",
+                    );
+                    wide(
+                        ui,
+                        "Endpoint",
+                        &mut self.aws_endpoint,
+                        "optional, e.g. http://localhost:8000 for DynamoDB Local",
+                    );
+                    return;
+                }
                 ui.label("Connect with");
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut self.use_url, false, "Host and port");
@@ -506,6 +555,7 @@ impl ProfileForm {
                         Driver::SqlServer => "sqlserver://user@host:1433/database",
                         Driver::ClickHouse => "clickhouse://user@host:8123/database",
                         Driver::DuckDb => "duckdb:/path/to/file.duckdb",
+                        Driver::DynamoDb => "",
                     };
                     wide(ui, "URL", &mut self.url, hint);
                     // Pick the driver from the URL as it's typed.
@@ -884,6 +934,27 @@ mod tests {
             }
         );
         assert_eq!(ProfileForm::edit(&p, Ok(())).build().unwrap(), p);
+
+        // DynamoDB: an AWS profile, a region and maybe an endpoint; nothing else.
+        let mut aws = ProfileForm::new(Ok(()));
+        aws.name = "orders".into();
+        aws.driver = Driver::DynamoDb;
+        aws.host = "ignored".into();
+        aws.aws_profile = " work ".into();
+        aws.aws_region = "eu-west-2".into();
+        let p = aws.build().unwrap();
+        assert_eq!(
+            p.aws,
+            Some(AwsTarget {
+                profile: "work".into(),
+                region: "eu-west-2".into(),
+                endpoint: String::new(),
+            })
+        );
+        assert!(p.host.is_empty());
+        assert_eq!(ProfileForm::edit(&p, Ok(())).build().unwrap(), p);
+        aws.aws_endpoint = "nope".into();
+        assert!(aws.build().is_err());
 
         // SQLite needs only the file.
         let mut lite = ProfileForm::new(Ok(()));
