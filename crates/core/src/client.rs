@@ -326,6 +326,26 @@ impl Client {
                     tables,
                 }))
             }
+            Command::Scans { profile, sql } => {
+                let p = self.store.get(&profile)?;
+                if !p.driver.is_aws() || p.aws.as_ref().is_some_and(|a| a.skip_scan_warning) {
+                    return Ok(Output::Scans { scans: vec![] });
+                }
+                #[cfg(feature = "dynamodb")]
+                {
+                    let pool = self.pool(&profile).await?;
+                    let scans =
+                        cancellable(cancel, Box::pin(pool.dynamo().await?.scans(&sql))).await?;
+                    Ok(Output::Scans { scans })
+                }
+                #[cfg(not(feature = "dynamodb"))]
+                {
+                    let _ = sql;
+                    Err(CoreError::Invalid(
+                        "this DataDrop was built without DynamoDB support".into(),
+                    ))
+                }
+            }
             Command::Schema { profile, schema } => {
                 let p = self.store.get(&profile)?;
                 let schema = default_schema(&p, schema)?;

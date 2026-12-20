@@ -73,6 +73,12 @@ pub enum Command {
     Catalog {
         profile: String,
     },
+    /// The DynamoDB `SELECT`s in `sql` that would scan their table or index, unless
+    /// the profile turns that warning off. Other databases have none.
+    Scans {
+        profile: String,
+        sql: String,
+    },
     /// A schema's structure: tables with their columns, keys, indexes and triggers;
     /// views, routines and sequences.
     Schema {
@@ -295,6 +301,9 @@ pub enum Output {
     },
     Query(QueryOutput),
     Catalog(Catalog),
+    Scans {
+        scans: Vec<Scan>,
+    },
     Schema(SchemaModel),
     Ddl {
         sql: String,
@@ -353,6 +362,48 @@ pub struct QueryOutput {
     /// What the server said besides the results (notices, `PRINT`), in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<crate::notices::ServerMessage>,
+}
+
+/// A `SELECT` that reads its whole table or index to find its results, or one that
+/// might (see `unknown`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scan {
+    /// Position in the script, from 0.
+    pub statement: usize,
+    pub table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    /// Unknown when the table can't be described.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_key: Option<String>,
+    /// Why it can't be told whether it scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
+}
+
+impl Scan {
+    /// What it reads, as "orders" or "orders's index by-date".
+    pub fn source(&self) -> String {
+        match &self.index {
+            Some(i) => format!("{}'s index {i}", self.table),
+            None => self.table.clone(),
+        }
+    }
+
+    pub fn warning(&self) -> String {
+        if let Some(why) = &self.unknown {
+            return format!("Couldn't tell whether this scans {}: {why}", self.source());
+        }
+        let key = match &self.partition_key {
+            Some(k) => format!("its partition key, {k},"),
+            None => "its partition key".into(),
+        };
+        format!(
+            "Scans {}: DynamoDB can read every item to find the results. Set {key} with = \
+             or IN in the WHERE to read only that key's items.",
+            self.source()
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

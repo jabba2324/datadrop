@@ -230,13 +230,19 @@ which DynamoDB Local accepts; anywhere else the credential chain's own error sta
 Statements are PartiQL, run with `ExecuteStatement`, which pages its results: pages
 are read until the row limit is passed, and Stop drops the request in flight. Items
 have no fixed attributes, so a result's columns are every attribute its items have,
-the table's keys first (from `DescribeTable`, kept per session), then the rest by
-name; a column's type is DynamoDB's (`S`, `N`, `M`…, or `N/S` when items differ).
+the table's keys first (from `DescribeTable`, kept per session for a minute), then
+the rest by name; a column's type is DynamoDB's (`S`, `N`, `M`…, or `N/S` when items differ).
 Strings, numbers and booleans show as themselves, binary as `0x…` hex, maps and lists
 as JSON, sets as JSON arrays. A DELETE succeeds whether or not its item exists, so
 it runs with `RETURNING ALL OLD *` (unless it has its own `RETURNING`) and counts
-what comes back; INSERT and UPDATE fail unless they change their one item. The
-explorer lists tables under one schema, `tables`; a table's columns are its keys, its
+what comes back; INSERT and UPDATE fail unless they change their one item. Each
+statement asks for its consumed capacity, summed over its pages into an INFO message.
+A `SELECT` scans its table or index unless every `OR` branch of its `WHERE` sets the
+partition key with `=` or `IN` (with no known key, only a `SELECT` without `WHERE`
+counts). The `Scans` command lists those, and the ones it can't tell about because
+the table can't be described; the app asks before running either. A scanning
+`SELECT` also gets a WARNING message. A profile's `skip_scan_warning` turns both off.
+The explorer lists tables under one schema, `tables`; a table's columns are its keys, its
 other declared attributes (index keys), then those seen in a sample of 20 items,
 marked as sampled; its comment is its billing mode and approximate item count.
 Autocompletion reads no items, only `DescribeTable`, as it loads whenever a tab

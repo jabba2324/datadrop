@@ -369,6 +369,10 @@ struct ProfileFields {
     /// DynamoDB: another endpoint, such as DynamoDB Local's http://localhost:8000.
     #[arg(long)]
     endpoint: Option<String>,
+    /// DynamoDB: whether the app warns before a query scans a whole table (default:
+    /// true).
+    #[arg(long)]
+    warn_scans: Option<bool>,
     /// Where to keep the passwords: keychain (the OS keychain) or file (the profile
     /// file, as plain text). New profiles use the keychain when there is one.
     #[arg(long)]
@@ -423,7 +427,11 @@ impl ProfileFields {
         if let Some(u) = self.user {
             p.user = u;
         }
-        if self.aws_profile.is_some() || self.region.is_some() || self.endpoint.is_some() {
+        if self.aws_profile.is_some()
+            || self.region.is_some()
+            || self.endpoint.is_some()
+            || self.warn_scans.is_some()
+        {
             let aws = p.aws.get_or_insert_with(Default::default);
             if let Some(v) = self.aws_profile {
                 aws.profile = v;
@@ -433,6 +441,9 @@ impl ProfileFields {
             }
             if let Some(v) = self.endpoint {
                 aws.endpoint = v;
+            }
+            if let Some(v) = self.warn_scans {
+                aws.skip_scan_warning = !v;
             }
         }
         if let Some(m) = self.ssl_mode {
@@ -1032,6 +1043,11 @@ fn print_output(out: &Output, format: Format) -> Result<()> {
         Output::HostTrusted { host } => eprintln!("Trusted the SSH server {host}."),
         Output::EditsApplied { statements } => {
             eprintln!("Saved: {statements} statement(s) committed.")
+        }
+        Output::Scans { scans } => {
+            for s in scans {
+                writeln!(stdout, "{}", s.warning())?;
+            }
         }
         Output::Catalog(c) => {
             for t in &c.tables {

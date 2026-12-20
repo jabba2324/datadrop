@@ -1777,3 +1777,122 @@ fn dynamodb_tabs_leave_out_plans_and_transactions() {
     assert!(h.query_by_label_contains("Analyze").is_none());
     assert!(h.query_by_label("Manual").is_none());
 }
+
+/// Start running `sql` in the first tab, on "orders", and wait for the scan warning.
+#[cfg(feature = "dynamodb")]
+fn scan_asked(h: &mut Harness<'static, App>, sql: &str) {
+    let doc = &mut h.state_mut().docs[0];
+    doc.profile = Some("orders".into());
+    doc.text = sql.into();
+    let ctx = h.ctx.clone();
+    h.state_mut().run(&ctx, true);
+    until(h, "the scan warning", |a| a.confirm.is_some());
+    h.run_steps(2);
+    h.get_by_label_contains("Scan the whole table?");
+    assert!(
+        h.state().docs[0].output.is_none(),
+        "nothing runs before it's answered"
+    );
+}
+
+#[cfg(feature = "dynamodb")]
+#[test]
+fn a_dynamodb_scan_asks_before_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    dynamodb_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let sql = r#"SELECT * FROM "orders""#;
+
+    scan_asked(&mut h, sql);
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().confirm.is_none());
+    assert!(h.state().docs[0].running.is_none() && h.state().docs[0].output.is_none());
+
+    scan_asked(&mut h, sql);
+    h.get_by_label("Run anyway").click();
+    until(&mut h, "the query", |a| a.docs[0].output.is_some());
+
+    h.state_mut().docs[0].output = None;
+    scan_asked(&mut h, sql);
+    h.get_by_label("Run and stop warning").click();
+    until(&mut h, "the query", |a| a.docs[0].output.is_some());
+    let p = h.state().backend.client.store().get("orders").unwrap();
+    assert!(p.aws.unwrap().skip_scan_warning);
+    // Not asked again for this connection: the next scan runs straight away.
+    h.state_mut().docs[0].output = None;
+    let ctx = h.ctx.clone();
+    h.state_mut().run(&ctx, true);
+    until(&mut h, "the query", |a| a.docs[0].output.is_some());
+    assert!(h.state().confirm.is_none());
+}
+
+#[cfg(feature = "dynamodb")]
+#[test]
+fn a_scan_check_shows_as_running_and_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    dynamodb_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let doc = &mut h.state_mut().docs[0];
+    doc.profile = Some("orders".into());
+    doc.text = r#"SELECT * FROM "orders""#.into();
+    let ctx = h.ctx.clone();
+    h.state_mut().run(&ctx, true);
+    let running = h.state().docs[0].running.as_ref().expect("the check runs");
+    running.cancel();
+    until(&mut h, "the check to stop", |a| a.docs[0].running.is_none());
+    h.run_steps(3);
+    assert!(h.state().confirm.is_none());
+    assert!(h.state().docs[0].output.is_none());
+    assert!(h.state().docs[0].scan_check.is_none());
+}
+
+#[cfg(feature = "dynamodb")]
+#[test]
+fn scan_warnings_wait_their_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    dynamodb_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let sql = r#"SELECT * FROM "orders""#;
+    let ctx = h.ctx.clone();
+    for _ in 0..2 {
+        let i = h.state_mut().new_tab(Some("orders".into()));
+        h.state_mut().docs[i].text = sql.into();
+        h.state_mut().run(&ctx, true);
+    }
+    let tabs = [h.state().docs.len() - 2, h.state().docs.len() - 1];
+    // Both checks are answered (nothing listens on the endpoint) before either is.
+    until(&mut h, "a scan warning", |a| a.confirm.is_some());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    h.run_steps(5);
+    for _ in tabs {
+        until(&mut h, "a scan warning", |a| a.confirm.is_some());
+        h.run_steps(2);
+        h.get_by_label("Run anyway").click();
+        h.run_steps(2);
+    }
+    until(&mut h, "both queries", |a| {
+        tabs.iter().all(|&i| a.docs[i].output.is_some())
+    });
+}
+
+#[cfg(feature = "dynamodb")]
+#[test]
+fn a_scan_that_cant_be_checked_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    dynamodb_profile(dir.path());
+    let mut h = app(dir.path());
+    until(&mut h, "the profiles", |a| !a.profiles.is_empty());
+    let doc = &mut h.state_mut().docs[0];
+    doc.profile = Some("orders".into());
+    doc.text = r#"SELECT * FROM "orders" WHERE total > 1"#.into();
+    let ctx = h.ctx.clone();
+    h.state_mut().run(&ctx, true);
+    until(&mut h, "the warning", |a| a.confirm.is_some());
+    h.run_steps(2);
+    h.get_by_label_contains("Run without the scan check?");
+    h.get_by_label_contains("Couldn't tell whether this scans orders");
+}

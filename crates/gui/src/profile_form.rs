@@ -41,6 +41,7 @@ pub struct ProfileForm {
     pub aws_profile: String,
     pub aws_region: String,
     pub aws_endpoint: String,
+    pub aws_warn_scans: bool,
     /// Whether the keychain can be used (and why not).
     keychain: Result<(), String>,
     show_password: bool,
@@ -188,6 +189,7 @@ impl ProfileForm {
                 .as_ref()
                 .map(|a| a.endpoint.clone())
                 .unwrap_or_default(),
+            aws_warn_scans: !p.aws.as_ref().is_some_and(|a| a.skip_scan_warning),
             keychain: Ok(()),
             show_password: false,
             test: None,
@@ -210,6 +212,7 @@ impl ProfileForm {
                     profile: self.aws_profile.trim().to_owned(),
                     region: self.aws_region.trim().to_owned(),
                     endpoint: self.aws_endpoint.trim().to_owned(),
+                    skip_scan_warning: !self.aws_warn_scans,
                 }),
                 ..Profile::default()
             };
@@ -540,6 +543,12 @@ impl ProfileForm {
                         &mut self.aws_endpoint,
                         "optional, e.g. http://localhost:8000 for DynamoDB Local",
                     );
+                    ui.label("");
+                    ui.checkbox(
+                        &mut self.aws_warn_scans,
+                        "Warn before a query scans a whole table",
+                    );
+                    ui.end_row();
                     return;
                 }
                 ui.label("Connect with");
@@ -948,11 +957,15 @@ mod tests {
             Some(AwsTarget {
                 profile: "work".into(),
                 region: "eu-west-2".into(),
-                endpoint: String::new(),
+                ..AwsTarget::default()
             })
         );
         assert!(p.host.is_empty());
         assert_eq!(ProfileForm::edit(&p, Ok(())).build().unwrap(), p);
+        aws.aws_warn_scans = false;
+        let quiet = aws.build().unwrap();
+        assert!(quiet.aws.as_ref().unwrap().skip_scan_warning);
+        assert_eq!(ProfileForm::edit(&quiet, Ok(())).build().unwrap(), quiet);
         aws.aws_endpoint = "nope".into();
         assert!(aws.build().is_err());
 

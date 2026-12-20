@@ -9,6 +9,7 @@ use aws_sdk_dynamodb::types::{
     KeyType, Projection, ProjectionType, PutRequest, ScalarAttributeType, WriteRequest,
 };
 use aws_smithy_http_client::tls;
+use datadrop_core::command::Scan;
 use datadrop_core::{AwsTarget, Client, Command, ConfigDir, Driver, Output, Profile, QueryOutput};
 
 struct Db {
@@ -85,9 +86,9 @@ async fn setup(name: &str) -> Option<Db> {
                 name: "test".into(),
                 driver: Driver::DynamoDb,
                 aws: Some(AwsTarget {
-                    profile: String::new(),
                     region: "us-east-1".into(),
                     endpoint,
+                    ..AwsTarget::default()
                 }),
                 ..Profile::default()
             },
@@ -655,4 +656,98 @@ async fn stop_and_carry_on() {
     assert!(q.cancelled);
     let q = ok(run(c, "SELECT * FROM \"dd_stop\"", 10).await);
     assert_eq!(q.results[0].rows.len(), 1);
+}
+
+async fn scans(client: &Client, sql: &str) -> Vec<Scan> {
+    match client
+        .execute(Command::Scans {
+            profile: "test".into(),
+            sql: sql.into(),
+        })
+        .await
+        .unwrap()
+    {
+        Output::Scans { scans } => scans,
+        o => panic!("{o:?}"),
+    }
+}
+
+fn warnings(q: &QueryOutput) -> Vec<&str> {
+    q.messages
+        .iter()
+        .filter(|m| m.severity == "WARNING")
+        .map(|m| m.text.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn scans_are_warned_about() {
+    let Some(db) = setup("dd_scans").await else {
+        return;
+    };
+    let c = &db.client;
+    assert_eq!(scans(c, "SELECT * FROM dd_scans WHERE pk = 'a'").await, []);
+    assert_eq!(
+        scans(
+            c,
+            "SELECT * FROM dd_scans WHERE sk = 1;\n\
+             SELECT * FROM \"dd_scans\".\"by-owner\" WHERE owner = 'x';\n\
+             SELECT * FROM \"dd_scans\".\"by-owner\" WHERE pk = 'a'"
+        )
+        .await,
+        [
+            Scan {
+                statement: 0,
+                table: "dd_scans".into(),
+                index: None,
+                partition_key: Some("pk".into()),
+                unknown: None,
+            },
+            Scan {
+                statement: 2,
+                table: "dd_scans".into(),
+                index: Some("by-owner".into()),
+                partition_key: Some("owner".into()),
+                unknown: None,
+            },
+        ]
+    );
+    assert_eq!(
+        scans(c, "INSERT INTO dd_scans VALUE {'pk': 'a', 'sk': 1}").await,
+        []
+    );
+
+    let q = ok(run(c, "SELECT * FROM dd_scans WHERE sk = 1", 10).await);
+    assert_eq!(
+        warnings(&q),
+        [
+            "Scans dd_scans: DynamoDB can read every item to find the results. Set its \
+          partition key, pk, with = or IN in the WHERE to read only that key's items."
+        ]
+    );
+    let q = ok(run(c, "SELECT * FROM dd_scans WHERE pk = 'a'", 10).await);
+    assert_eq!(warnings(&q), Vec::<&str>::new());
+
+    // Turned off for the connection: no scans reported, and no warning.
+    let Output::Profile { mut profile } = c
+        .execute(Command::ProfileGet {
+            name: "test".into(),
+            show_password: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    profile.aws.as_mut().unwrap().skip_scan_warning = true;
+    c.execute(Command::ProfileSave {
+        profile,
+        previous_name: Some("test".into()),
+        overwrite: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(scans(c, "SELECT * FROM dd_scans").await, []);
+    let q = ok(run(c, "SELECT * FROM dd_scans", 10).await);
+    assert_eq!(warnings(&q), Vec::<&str>::new());
 }
