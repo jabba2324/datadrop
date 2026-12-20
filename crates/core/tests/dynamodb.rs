@@ -187,16 +187,17 @@ async fn queries_values_and_limits() {
         ]
     );
 
-    // A SELECT that finds nothing still has the key columns.
+    // A SELECT that finds nothing still has the key columns, typed, so an item can
+    // be added in the grid.
     let q = ok(run(c, "SELECT * FROM \"dd_queries\" WHERE pk = 'none'", 100).await);
     assert!(q.results[0].returns_rows);
     assert!(q.results[0].rows.is_empty());
-    let names: Vec<&str> = q.results[0]
+    let columns: Vec<(&str, &str)> = q.results[0]
         .columns
         .iter()
-        .map(|c| c.name.as_str())
+        .map(|c| (c.name.as_str(), c.type_name.as_str()))
         .collect();
-    assert_eq!(names, ["pk", "sk"]);
+    assert_eq!(columns, [("pk", "S"), ("sk", "N")]);
 
     // The row limit.
     let mut puts = vec![];
@@ -502,13 +503,6 @@ async fn relational_commands_are_refused() {
             .await;
         refused(plan, "query plans");
     }
-    let edits = c
-        .execute(Command::ApplyEdits {
-            profile: "test".into(),
-            statements: vec!["DELETE FROM \"dd_refused\" WHERE pk = 'x' AND sk = 1".into()],
-        })
-        .await;
-    refused(edits, "editing in the grid");
     let tx = c
         .execute(Command::Transaction {
             profile: "test".into(),
@@ -750,4 +744,127 @@ async fn scans_are_warned_about() {
     assert_eq!(scans(c, "SELECT * FROM dd_scans").await, []);
     let q = ok(run(c, "SELECT * FROM dd_scans", 10).await);
     assert_eq!(warnings(&q), Vec::<&str>::new());
+}
+
+async fn apply(client: &Client, statements: Vec<String>) -> datadrop_core::Result<Output> {
+    client
+        .execute(Command::ApplyEdits {
+            profile: "test".into(),
+            statements,
+        })
+        .await
+}
+
+/// Each item's attributes as grid text, by name.
+async fn items(client: &Client, table: &str) -> Vec<Vec<(String, Option<String>)>> {
+    let q = ok(run(client, &format!("SELECT * FROM \"{table}\""), 100).await);
+    let r = &q.results[0];
+    let mut items: Vec<Vec<(String, Option<String>)>> = r
+        .rows
+        .iter()
+        .map(|row| {
+            r.columns
+                .iter()
+                .zip(row)
+                .filter(|(_, v)| v.is_some())
+                .map(|(c, v)| (c.name.clone(), v.clone()))
+                .collect()
+        })
+        .collect();
+    items.sort();
+    items
+}
+
+fn attrs(pairs: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).into(), Some((*v).into())))
+        .collect()
+}
+
+#[tokio::test]
+async fn grid_edits_save_together() {
+    use datadrop_core::edit::{self, Edits};
+    use std::collections::BTreeMap;
+
+    let Some(db) = setup("dd_edits").await else {
+        return;
+    };
+    let c = &db.client;
+    for item in [
+        "{'pk': 'a', 'sk': 1, 'note': 'x', 'doc': {'n': [1, 'two']}, 'qty': 3}",
+        "{'pk': 'b', 'sk': 2, 'note': 'y'}",
+    ] {
+        ok(run(c, &format!("INSERT INTO \"dd_edits\" VALUE {item}"), 1).await);
+    }
+    let q = ok(run(c, "SELECT * FROM \"dd_edits\" WHERE pk IN ['a', 'b']", 100).await);
+    let r = &q.results[0];
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let row = |pk: &str| {
+        r.rows
+            .iter()
+            .position(|row| row[0].as_deref() == Some(pk))
+            .unwrap()
+    };
+
+    let mut e = Edits::default();
+    e.cells.insert((row("a"), col("note")), Some("it's".into()));
+    e.cells.insert(
+        (row("a"), col("doc")),
+        Some(r#"{"n": [2], "m": {"t": true}}"#.into()),
+    );
+    e.cells.insert((row("a"), col("qty")), None);
+    e.deleted.insert(row("b"));
+    e.inserted.push(BTreeMap::from([
+        (col("pk"), Some("c".into())),
+        (col("sk"), Some("3".into())),
+        (col("qty"), Some("7".into())),
+    ]));
+    let key = ["pk".to_owned(), "sk".to_owned()];
+    let statements = edit::partiql_statements("dd_edits", &key, &r.columns, &r.rows, &e).unwrap();
+    match apply(c, statements).await.unwrap() {
+        Output::EditsApplied { statements } => assert_eq!(statements, 3),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(
+        items(c, "dd_edits").await,
+        [
+            attrs(&[
+                ("pk", "a"),
+                ("sk", "1"),
+                ("doc", r#"{"m":{"t":true},"n":[2]}"#),
+                ("note", "it's"),
+            ]),
+            attrs(&[("pk", "c"), ("sk", "3"), ("qty", "7")]),
+        ]
+    );
+
+    // An item changed or added meanwhile saves nothing, and says which statement.
+    let before = items(c, "dd_edits").await;
+    let gone = apply(
+        c,
+        vec![
+            "UPDATE \"dd_edits\" SET \"note\" = 'z' WHERE \"pk\" = 'a' AND \"sk\" = 1".into(),
+            "UPDATE \"dd_edits\" SET \"note\" = 'z' WHERE \"pk\" = 'b' AND \"sk\" = 2".into(),
+        ],
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        gone.contains("statement 2") && gone.contains("no longer exists"),
+        "{gone}"
+    );
+    let exists = apply(
+        c,
+        vec!["INSERT INTO \"dd_edits\" VALUE {'pk': 'c', 'sk': 3}".into()],
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        exists.contains("statement 1") && exists.contains("already exists"),
+        "{exists}"
+    );
+    assert_eq!(items(c, "dd_edits").await, before);
 }

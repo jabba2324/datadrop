@@ -248,8 +248,18 @@ marked as sampled; its comment is its billing mode and approximate item count.
 Autocompletion reads no items, only `DescribeTable`, as it loads whenever a tab
 opens. Its calls are boxed: the SDK's futures are large, and inline they'd overflow
 the stack of the futures that run every driver. Diffs, the table editor, DDL,
-import, plans, grid edits and transactions don't apply: the core refuses those
-commands, and the CLI and the app refuse diagrams. Auto-commit off is ignored, and
+import, plans and transactions don't apply: the core refuses those commands, and the
+CLI and the app refuse diagrams. Grid edits do: a result from one table (or one of its
+indexes, whose items are the table's) is edited by the table's key, and the edits
+become PartiQL `UPDATE … SET/REMOVE`, `DELETE` and `INSERT … VALUE {…}` statements, run
+together with `ExecuteTransaction` (at most 100). A result with a nested path in its
+`SELECT` (`m.x`, `l[0]`) can't be edited: DynamoDB names the value by its last step,
+so saving it would write a top-level attribute. A value keeps its column's type;
+maps, lists and sets are typed as JSON, so inside an edited map or list a set becomes
+a list and a binary value its hex string. Binary attributes, and columns with several
+types or only NULLs, can't be edited; NULL removes an attribute, and key attributes can't change. An `UPDATE` of an
+item that's gone, or an `INSERT` of one that exists, cancels the transaction; a
+`DELETE` of an item that's gone succeeds, whatever condition it has. Auto-commit off is ignored, and
 results are sorted where they are rather than by wrapping the query.
 
 ## Packaging

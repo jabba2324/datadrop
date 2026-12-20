@@ -20,9 +20,10 @@ use aws_sdk_dynamodb::config::{
     Credentials, ProvideCredentials, Region, SharedCredentialsProvider,
 };
 use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
+use aws_sdk_dynamodb::operation::execute_transaction::ExecuteTransactionError;
 use aws_sdk_dynamodb::types::{
-    AttributeValue, BillingMode, KeySchemaElement, KeyType, ReturnConsumedCapacity,
-    TableDescription,
+    AttributeValue, BillingMode, CancellationReason, KeySchemaElement, KeyType,
+    ParameterizedStatement, ReturnConsumedCapacity, TableDescription,
 };
 use aws_smithy_http_client::tls;
 use futures::StreamExt;
@@ -315,6 +316,34 @@ impl DynServer {
         Ok(tables)
     }
 
+    /// Run `statements` with `ExecuteTransaction`: all of them, or none if one fails.
+    pub async fn transact(&self, statements: &[String]) -> Result<()> {
+        let statements = statements
+            .iter()
+            .map(|s| {
+                ParameterizedStatement::builder()
+                    .statement(s)
+                    .build()
+                    .map_err(|e| CoreError::Invalid(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        match self
+            .client
+            .execute_transaction()
+            .set_transact_statements(Some(statements))
+            .send()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(match e.as_service_error() {
+                Some(ExecuteTransactionError::TransactionCanceledException(t)) => {
+                    cancelled(t.cancellation_reasons())
+                }
+                _ => sdk_error(e),
+            }),
+        }
+    }
+
     /// The first request fetches credentials, which can hang, so it has a timeout.
     pub async fn reachable(&self) -> Result<()> {
         let request = self.client.list_tables().limit(1).send();
@@ -484,6 +513,45 @@ fn empty_table(name: String) -> TableModel {
     }
 }
 
+/// The error for a transaction DynamoDB cancels: the first statement it refuses, and why.
+fn cancelled(reasons: &[CancellationReason]) -> CoreError {
+    let Some((i, r)) = reasons
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.code().is_some_and(|c| c != "None"))
+    else {
+        return CoreError::Database("DynamoDB cancelled the transaction, nothing was saved".into());
+    };
+    let n = i + 1;
+    let message = r.message().unwrap_or_default();
+    CoreError::Database(match r.code().unwrap_or_default() {
+        "ConditionalCheckFailed" => {
+            format!("statement {n}'s item no longer exists, so nothing was saved")
+        }
+        // DynamoDB Local says ValidationError for a duplicate.
+        code if code == "DuplicateItem" || message.contains("Duplicate primary key") => {
+            format!("statement {n}'s item already exists, so nothing was saved")
+        }
+        code => format!("statement {n} failed, nothing was saved: {code}: {message}"),
+    })
+}
+
+/// Key attributes, partition key first, with their types.
+fn key_columns(d: &TableDescription) -> Vec<Column> {
+    key_names(d.key_schema())
+        .into_iter()
+        .map(|name| Column {
+            type_name: d
+                .attribute_definitions()
+                .iter()
+                .find(|a| a.attribute_name() == name)
+                .map(|a| a.attribute_type().as_str().to_owned())
+                .unwrap_or_default(),
+            name,
+        })
+        .collect()
+}
+
 /// Key attributes, partition key first.
 fn key_names(schema: &[KeySchemaElement]) -> Vec<String> {
     let mut keys: Vec<(bool, String)> = schema
@@ -604,7 +672,7 @@ impl DynConn {
         if let Some((table, index)) = selected(sql) {
             let described = self.described(&table).await;
             if let Some(d) = &described {
-                keys = key_names(d.key_schema());
+                keys = key_columns(d);
             }
             scan = scan_of(0, sql, table, index, described.as_ref());
         }
@@ -722,7 +790,7 @@ enum Produced {
     Items {
         query: bool,
         read: Read,
-        keys: Vec<String>,
+        keys: Vec<Column>,
         /// A `SELECT` that scans.
         scan: Option<Scan>,
     },
@@ -732,18 +800,13 @@ enum Produced {
 fn grid(
     sql: &str,
     items: &[Item],
-    keys: Vec<String>,
+    keys: Vec<Column>,
     max_rows: usize,
 ) -> (Vec<Column>, Vec<Vec<Option<String>>>) {
-    let (mut columns, rows) = table_of(items, &keys, max_rows);
+    let names: Vec<String> = keys.iter().map(|k| k.name.clone()).collect();
+    let (mut columns, rows) = table_of(items, &names, max_rows);
     if items.is_empty() && selects_everything(sql) {
-        columns = keys
-            .into_iter()
-            .map(|name| Column {
-                name,
-                type_name: String::new(),
-            })
-            .collect();
+        columns = keys;
     }
     (columns, rows)
 }

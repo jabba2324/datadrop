@@ -1615,6 +1615,41 @@ fn dynamodb_rows(dir: &std::path::Path) -> Harness<'static, App> {
 }
 
 #[test]
+fn dynamodb_edits_are_reviewed_as_partiql() {
+    use crate::grid_edit::Editability;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dynamodb_rows(dir.path());
+    // It goes on to look up the table's key (which fails here, with no DynamoDB).
+    assert!(!matches!(&h.state().docs[0].grid.editability,
+            Editability::ReadOnly(m) if m.contains("can't be edited") || m.starts_with("Only")),);
+    {
+        let a = h.state_mut();
+        a.docs[0].grid.editability = Editability::Editable {
+            source: datadrop_core::edit::SourceTable {
+                schema: None,
+                table: "orders".into(),
+            },
+            key: vec!["pk".into()],
+        };
+        let rows = a.docs[0].output.as_ref().unwrap().results[0].rows.clone();
+        a.docs[0].grid.set(0, 1, Some("3".into()), &rows);
+        a.docs[0].grid.edits.deleted.insert(1);
+    }
+    h.run_steps(2);
+    h.get_by_label_contains("Review and save (2)").click();
+    h.run_steps(3);
+    let review = h.state().docs[0].grid.review.as_ref().unwrap();
+    assert_eq!(
+        review.statements,
+        [
+            "UPDATE \"orders\" SET \"total\" = 3 WHERE \"pk\" = 'b'",
+            "DELETE FROM \"orders\" WHERE \"pk\" = 'a'",
+        ]
+    );
+    h.get_by_label_contains("one DynamoDB transaction");
+}
+
+#[test]
 fn dynamodb_results_sort_where_they_are() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = dynamodb_rows(dir.path());
