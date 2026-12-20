@@ -79,7 +79,8 @@ jobs:
           --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Ci-only_2026!' -Q 'SELECT 1'"
           --health-interval 3s --health-timeout 10s --health-retries 60
       clickhouse:
-        image: clickhouse/clickhouse-server:latest
+        # 26.12+ images ship without a shell, which the health check needs.
+        image: clickhouse/clickhouse-server:26.11
         env:
           CLICKHOUSE_PASSWORD: ci-only
         ports: ["8123:8123"]
