@@ -2310,11 +2310,6 @@ impl App {
             Some(f) if f.wrapped == r.sql && !f.base.is_empty() => &f.base,
             _ => &r.sql,
         };
-        if dialect == Dialect::PartiQL {
-            d.grid.editability =
-                Editability::ReadOnly("DynamoDB items can't be edited in the grid.".into());
-            return;
-        }
         if dialect == Dialect::ClickHouse {
             d.grid.editability = Editability::ReadOnly(
                 "ClickHouse changes rows with ALTER TABLE … UPDATE / DELETE, not one by one."
@@ -2323,6 +2318,11 @@ impl App {
             return;
         }
         d.grid.editability = match edit::source_table(sql, dialect) {
+            None if dialect == Dialect::PartiQL => Editability::ReadOnly(
+                "Only whole attributes of one table's items can be edited (no nested paths \
+                 such as m.x or l[0])."
+                    .into(),
+            ),
             None => Editability::ReadOnly(
                 "Only results from a single table can be edited (no joins, grouping, DISTINCT \
                  or subqueries)."
@@ -2406,8 +2406,13 @@ impl App {
         let Editability::Editable { source, key } = &d.grid.editability else {
             return;
         };
-        let columns: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
-        match edit::statements(dialect, source, key, &columns, &r.rows, &d.grid.edits) {
+        let statements = if dialect == Dialect::PartiQL {
+            edit::partiql_statements(&source.table, key, &r.columns, &r.rows, &d.grid.edits)
+        } else {
+            let columns: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
+            edit::statements(dialect, source, key, &columns, &r.rows, &d.grid.edits)
+        };
+        match statements {
             Ok(statements) if statements.is_empty() => {
                 self.toasts.info("Nothing has changed.");
             }
@@ -2430,6 +2435,7 @@ impl App {
         let Some(profile) = self.docs[i].profile.clone() else {
             return;
         };
+        let dynamodb = self.dialect_of(Some(&profile)) == Dialect::PartiQL;
         let Some(review) = &mut self.docs[i].grid.review else {
             return;
         };
@@ -2446,20 +2452,21 @@ impl App {
             .styled(ctx)
             .show(ctx, |ui| {
                 ui.set_width(620.0);
-                kit::sheet_header(
-                    ui,
-                    "Save changes",
-                    Some(&format!(
-                        "{} statement{} will run in one transaction. If any of them doesn't \
-                     change exactly one row, nothing is saved.",
-                        review.statements.len(),
-                        if review.statements.len() == 1 {
-                            ""
-                        } else {
-                            "s"
-                        }
-                    )),
-                );
+                let n = review.statements.len();
+                let plural = if n == 1 { "" } else { "s" };
+                let note = if dynamodb {
+                    format!(
+                        "{n} statement{plural} will run in one DynamoDB transaction. If an \
+                         item to change no longer exists, or one to add already does, nothing \
+                         is saved."
+                    )
+                } else {
+                    format!(
+                        "{n} statement{plural} will run in one transaction. If any of them \
+                         doesn't change exactly one row, nothing is saved."
+                    )
+                };
+                kit::sheet_header(ui, "Save changes", Some(&note));
                 let mut text = review
                     .statements
                     .iter()

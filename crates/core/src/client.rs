@@ -818,6 +818,12 @@ impl Client {
         if statements.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "dynamodb")]
+        if profile.driver == Driver::DynamoDb {
+            let server =
+                cancellable(cancel, Box::pin(crate::dynamo::DynServer::new(profile))).await?;
+            return cancellable(cancel, Box::pin(server.transact(statements))).await;
+        }
         let via = cancellable(cancel, self.via(profile)).await?;
         let mut s = cancellable(cancel, Session::connect(profile, via)).await?;
         let begin = sql::begin(profile.driver.into());

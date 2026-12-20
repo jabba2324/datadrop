@@ -246,7 +246,6 @@ impl Command {
             Command::AlterTable { profile, .. } => (vec![profile], "the table editor"),
             Command::Import { profile, .. } => (vec![profile], "import"),
             Command::Explain { profile, .. } => (vec![profile], "query plans"),
-            Command::ApplyEdits { profile, .. } => (vec![profile], "editing in the grid"),
             Command::Transaction { profile, .. } => (vec![profile], "transactions"),
             _ => return None,
         })
