@@ -13,8 +13,14 @@ default = ["sqlserver"]
 sqlserver = ["dep:mssql-tds", "dep:openssl"]
 # DuckDB, embedded (built from its C++ source: slow to compile, and large).
 duckdb = ["dep:duckdb"]
+# Amazon DynamoDB, through the AWS SDK (many crates: release builds have it).
+dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-http-client"]
 
 [dependencies]
+# Without their default HTTPS client, which builds aws-lc: rustls with ring instead.
+aws-config = { version = "1", default-features = false, features = ["rt-tokio", "credentials-process", "sso"], optional = true }
+aws-sdk-dynamodb = { version = "1", default-features = false, features = ["rt-tokio"], optional = true }
+aws-smithy-http-client = { version = "1", features = ["rustls-ring", "rt-tokio"], optional = true }
 csv.workspace = true
 mssql-tds = { workspace = true, optional = true }
 # DuckDB 1.5 (1.5.6 or later: earlier ones bundle an fmt that newer MSVC rejects). 2.0

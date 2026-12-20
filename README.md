@@ -2,8 +2,8 @@
 
 **A fast, open-source SQL client for the desktop and the terminal.**
 
-DataDrop is one native app for PostgreSQL, MySQL, SQLite, SQL Server, ClickHouse and
-DuckDB. You get a schema browser, an editor that knows your tables, a results grid you
+DataDrop is one native app for PostgreSQL, MySQL, SQLite, SQL Server, ClickHouse,
+DuckDB and DynamoDB. You get a schema browser, an editor that knows your tables, a results grid you
 can edit, query plans, ER diagrams and schema diffs. A command line does everything the
 app does, for scripts and servers.
 
@@ -101,13 +101,16 @@ explains how the pieces fit.
 | SQL Server | 2022 | [`mssql-tds`](https://crates.io/crates/mssql-tds) 0.3, the native TDS protocol |
 | ClickHouse | latest | DataDrop's own client, over the HTTP interface with [`ureq`](https://crates.io/crates/ureq) 3 |
 | DuckDB | 1.5 | [`duckdb`](https://crates.io/crates/duckdb) (duckdb-rs), with the engine compiled in |
+| DynamoDB | DynamoDB Local | [`aws-sdk-dynamodb`](https://crates.io/crates/aws-sdk-dynamodb) 1, queries in PartiQL |
 | CockroachDB | latest | the PostgreSQL driver |
 
-PostgreSQL, MySQL, SQL Server and ClickHouse are tested against real servers on every
-change, in CI; SQLite and DuckDB need no server.
+PostgreSQL, MySQL, SQL Server, ClickHouse and DynamoDB (DynamoDB Local) are tested
+against real servers on every change, in CI; SQLite and DuckDB need no server.
 
 All of the above work everywhere, except that ClickHouse results are read-only in the
-grid (it has no keys to match rows on) and ClickHouse has no transactions. SSH tunnels
+grid (it has no keys to match rows on) and ClickHouse has no transactions. DynamoDB
+tables have no fixed schema, so they have no ER diagrams, schema diffs, table editor,
+DDL, import, query plans or transactions, and its results are read-only in the grid. SSH tunnels
 use [`russh`](https://crates.io/crates/russh). Passwords go through
 [`keyring-core`](https://crates.io/crates/keyring-core): the macOS Keychain, Windows
 Credential Manager or the Secret Service on Linux.
@@ -211,6 +214,8 @@ Two features choose what's compiled in:
 - `sqlserver` (on by default): SQL Server. Leave it out with `--no-default-features`.
 - `duckdb` (off by default; the releases have it): DuckDB, built from its C++ source,
   which takes a while. `cargo run -p datadrop-gui --features duckdb`.
+- `dynamodb` (off by default; the releases have it): DynamoDB, through the AWS SDK,
+  which adds many crates. `cargo run -p datadrop-gui --features dynamodb`.
 
 ### Tests
 
@@ -222,8 +227,9 @@ That runs everything that needs no server: the core's tests, SQLite and DuckDB, 
 command line, and the desktop app's UI tests (with
 [egui_kittest](https://crates.io/crates/egui_kittest), no window needed).
 
-The PostgreSQL, MySQL, SQL Server and ClickHouse tests run when these variables point at
-servers you can create schemas and databases on; they're skipped otherwise:
+The PostgreSQL, MySQL, SQL Server, ClickHouse and DynamoDB tests run when these
+variables point at servers you can create schemas, databases and tables on; they're
+skipped otherwise:
 
 ```sh
 docker run -d --rm -p 5432:5432 -e POSTGRES_PASSWORD=test postgres:17
@@ -231,11 +237,13 @@ docker run -d --rm -p 3306:3306 -e MYSQL_ROOT_PASSWORD=test mysql:8.4
 docker run -d --rm -p 1433:1433 -e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=Test_pw_1234' \
   mcr.microsoft.com/mssql/server:2022-latest
 docker run -d --rm -p 8123:8123 -e CLICKHOUSE_PASSWORD=test clickhouse/clickhouse-server
+docker run -d --rm -p 8000:8000 amazon/dynamodb-local
 
 export DATADROP_TEST_POSTGRES_URL=postgres://postgres:test@127.0.0.1:5432/postgres
 export DATADROP_TEST_MYSQL_URL=mysql://root:test@127.0.0.1:3306/mysql
 export DATADROP_TEST_MSSQL_URL='sqlserver://sa:Test_pw_1234@127.0.0.1:1433/master'
 export DATADROP_TEST_CLICKHOUSE_URL=clickhouse://default:test@127.0.0.1:8123/default
+export DATADROP_TEST_DYNAMODB_ENDPOINT=http://127.0.0.1:8000
 cargo test --workspace --all-features
 ```
 

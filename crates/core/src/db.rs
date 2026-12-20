@@ -234,6 +234,8 @@ enum Conn {
     Ch(Box<crate::clickhouse::ChConn>),
     #[cfg(feature = "duckdb")]
     Duck(Box<crate::duck::DuckConn>),
+    #[cfg(feature = "dynamodb")]
+    Dyn(Box<crate::dynamo::DynConn>),
 }
 
 /// How to stop a running statement.
@@ -251,6 +253,9 @@ enum Stopper {
         crate::clickhouse::ChServer,
         Arc<std::sync::Mutex<Option<String>>>,
     ),
+    /// DynamoDB: dropping the request stops it.
+    #[cfg(feature = "dynamodb")]
+    Dropped,
     /// DuckDB interrupts the connection's query from any thread.
     #[cfg(feature = "duckdb")]
     Interrupt(Arc<duckdb::InterruptHandle>),
@@ -442,6 +447,14 @@ impl Session {
             }
             #[cfg(not(feature = "duckdb"))]
             Driver::DuckDb => return Err(no_duckdb()),
+            #[cfg(feature = "dynamodb")]
+            Driver::DynamoDb => {
+                // Boxed here and below: inline, the AWS SDK's futures overflow the stack.
+                let c = Box::pin(crate::dynamo::DynConn::connect(profile)).await?;
+                (Conn::Dyn(Box::new(c)), Stopper::Dropped)
+            }
+            #[cfg(not(feature = "dynamodb"))]
+            Driver::DynamoDb => return Err(no_dynamodb()),
         };
         Ok(Session {
             conn,
@@ -460,6 +473,10 @@ impl Session {
     /// (severity, text). (SQL Server's `PRINT` and the like; PostgreSQL's notices
     /// come through [`crate::notices`].)
     pub fn take_messages(&mut self) -> Vec<(String, String)> {
+        #[cfg(feature = "dynamodb")]
+        if let Conn::Dyn(c) = &mut self.conn {
+            return c.take_messages();
+        }
         #[cfg(feature = "sqlserver")]
         if let Conn::Ms(c) = &mut self.conn {
             return c
@@ -495,6 +512,8 @@ impl Session {
             Conn::Ch(c) => return c.run(sql, max_rows).await,
             #[cfg(feature = "duckdb")]
             Conn::Duck(c) => return c.run(sql, max_rows).await,
+            #[cfg(feature = "dynamodb")]
+            Conn::Dyn(c) => return Box::pin(c.run(sql, max_rows)).await,
             #[cfg(feature = "sqlserver")]
             Conn::Ms(c) => {
                 // The batch's last result set (or, without one, its row counts).
@@ -610,6 +629,7 @@ impl Session {
                     .collect();
                 plan::parse_indented(&lines)
             }
+            Driver::DynamoDb => Err(CoreError::Invalid("DynamoDB has no query plans".into())),
             Driver::SqlServer => {
                 // SHOWPLAN_ALL describes the plan (without running it); STATISTICS
                 // PROFILE runs the statement and adds the plan with actual rows.
@@ -648,6 +668,8 @@ impl Session {
             Conn::Ch(c) => c.export(sql, w).await?,
             #[cfg(feature = "duckdb")]
             Conn::Duck(c) => c.export(sql, w).await?,
+            #[cfg(feature = "dynamodb")]
+            Conn::Dyn(c) => Box::pin(c.export(sql, w)).await?,
         })
     }
 
@@ -679,6 +701,8 @@ impl Session {
             Conn::Lite(c) => scalar!(c, "SELECT 'SQLite ' || sqlite_version()").await,
             #[cfg(feature = "duckdb")]
             Conn::Duck(c) => c.server_version().await,
+            #[cfg(feature = "dynamodb")]
+            Conn::Dyn(_) => Ok("Amazon DynamoDB".into()),
             Conn::Ch(c) => {
                 let r = c.run("SELECT concat('ClickHouse ', version())", 1).await?;
                 Ok(r.rows
@@ -719,6 +743,8 @@ impl Session {
                 h.interrupt();
                 Ok(())
             }
+            #[cfg(feature = "dynamodb")]
+            Stopper::Dropped => Ok(()),
             Stopper::Kill(server, running) => {
                 let id = running.lock().expect("running").clone();
                 match id {
@@ -742,6 +768,16 @@ impl Session {
         }
     }
 
+    /// After a cancel: check the session can run statements again. A cancelled
+    /// DynamoDB request is dropped, so there's nothing to wait for.
+    pub async fn settle(&mut self) -> Result<()> {
+        #[cfg(feature = "dynamodb")]
+        if let Conn::Dyn(_) = self.conn {
+            return Ok(());
+        }
+        self.run("SELECT 1", 1).await.map(|_| ())
+    }
+
     /// After a cancel has taken effect: let the next statement run.
     pub fn clear_cancel(&self) {
         if let Stopper::Flag(flag) = &self.stop {
@@ -762,6 +798,8 @@ impl Session {
             Conn::Ch(_) => Ok(()),
             #[cfg(feature = "duckdb")]
             Conn::Duck(_) => Ok(()),
+            #[cfg(feature = "dynamodb")]
+            Conn::Dyn(_) => Ok(()),
         };
     }
 }
@@ -789,7 +827,11 @@ async fn cancel_on_server(profile: &Profile, via: &Endpoint, server_id: u64) -> 
                 .await?;
             let _ = c.close().await;
         }
-        Driver::Sqlite | Driver::SqlServer | Driver::ClickHouse | Driver::DuckDb => {}
+        Driver::Sqlite
+        | Driver::SqlServer
+        | Driver::ClickHouse
+        | Driver::DuckDb
+        | Driver::DynamoDb => {}
     }
     Ok(())
 }
@@ -802,6 +844,16 @@ fn no_sql_server() -> CoreError {
 #[cfg(not(feature = "duckdb"))]
 fn no_duckdb() -> CoreError {
     CoreError::Invalid("this DataDrop was built without DuckDB support".into())
+}
+
+#[cfg(not(feature = "dynamodb"))]
+fn no_dynamodb() -> CoreError {
+    CoreError::Invalid("this DataDrop was built without DynamoDB support".into())
+}
+
+#[cfg(feature = "dynamodb")]
+fn no_catalog() -> CoreError {
+    CoreError::Invalid("DynamoDB has no SQL catalog".into())
 }
 
 #[cfg(feature = "sqlserver")]
@@ -826,6 +878,24 @@ pub enum MetaPool {
     /// DuckDB: a connection for each query, from the process's open database.
     #[cfg(feature = "duckdb")]
     Duck(Box<Profile>),
+    /// DynamoDB: the AWS client, made when first needed.
+    #[cfg(feature = "dynamodb")]
+    Dyn(Arc<DynMeta>),
+}
+
+#[cfg(feature = "dynamodb")]
+pub struct DynMeta {
+    profile: Profile,
+    server: tokio::sync::OnceCell<crate::dynamo::DynServer>,
+}
+
+#[cfg(feature = "dynamodb")]
+impl DynMeta {
+    async fn server(&self) -> Result<&crate::dynamo::DynServer> {
+        self.server
+            .get_or_try_init(|| Box::pin(crate::dynamo::DynServer::new(&self.profile)))
+            .await
+    }
 }
 
 #[cfg(feature = "sqlserver")]
@@ -902,6 +972,13 @@ impl MetaPool {
             Driver::DuckDb => MetaPool::Duck(Box::new(profile.clone())),
             #[cfg(not(feature = "duckdb"))]
             Driver::DuckDb => return Err(no_duckdb()),
+            #[cfg(feature = "dynamodb")]
+            Driver::DynamoDb => MetaPool::Dyn(Arc::new(DynMeta {
+                profile: profile.clone(),
+                server: tokio::sync::OnceCell::new(),
+            })),
+            #[cfg(not(feature = "dynamodb"))]
+            Driver::DynamoDb => return Err(no_dynamodb()),
         })
     }
 
@@ -928,6 +1005,8 @@ impl MetaPool {
             MetaPool::Ch(server) => crate::clickhouse::text_rows(server, sql, binds).await?,
             #[cfg(feature = "duckdb")]
             MetaPool::Duck(p) => crate::duck::text_rows(p, sql, binds).await?,
+            #[cfg(feature = "dynamodb")]
+            MetaPool::Dyn(_) => return Err(no_catalog()),
             #[cfg(feature = "sqlserver")]
             MetaPool::Ms(m) => {
                 // Parameters are @p1, @p2... written in as literals.
@@ -956,6 +1035,14 @@ impl MetaPool {
         })
     }
 
+    #[cfg(feature = "dynamodb")]
+    pub(crate) async fn dynamo(&self) -> Result<&crate::dynamo::DynServer> {
+        match self {
+            MetaPool::Dyn(m) => m.server().await,
+            _ => Err(CoreError::Invalid("not a DynamoDB connection".into())),
+        }
+    }
+
     pub fn driver(&self) -> Driver {
         match self {
             MetaPool::Pg(_) => Driver::Postgres,
@@ -966,11 +1053,19 @@ impl MetaPool {
             MetaPool::Ch(_) => Driver::ClickHouse,
             #[cfg(feature = "duckdb")]
             MetaPool::Duck(_) => Driver::DuckDb,
+            #[cfg(feature = "dynamodb")]
+            MetaPool::Dyn(_) => Driver::DynamoDb,
         }
     }
 
     pub async fn schemas(&self) -> Result<Vec<String>> {
         Ok(match self {
+            #[cfg(feature = "dynamodb")]
+            MetaPool::Dyn(m) => {
+                // Fail here, as the other drivers do, if it can't be reached.
+                Box::pin(m.server().await?.reachable()).await?;
+                vec![crate::profile::DYNAMODB_SCHEMA.to_owned()]
+            }
             MetaPool::Pg(p) => sqlx::query(
                 "SELECT nspname::text FROM pg_namespace \
                  WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' ORDER BY 1",
@@ -1043,6 +1138,12 @@ impl MetaPool {
             _ => TableKind::Table,
         };
         let rows: Vec<(Option<String>, Option<String>)> = match self {
+            #[cfg(feature = "dynamodb")]
+            MetaPool::Dyn(m) => Box::pin(m.server().await?.tables())
+                .await?
+                .into_iter()
+                .map(|t| (Some(t), None))
+                .collect(),
             MetaPool::Pg(p) => sqlx::query(
                 "SELECT c.relname::text, c.relkind::text FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -1137,6 +1238,8 @@ impl MetaPool {
 
     pub async fn columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>> {
         let rows: Vec<[Option<String>; 5]> = match self {
+            #[cfg(feature = "dynamodb")]
+            MetaPool::Dyn(m) => return Box::pin(m.server().await?.columns(table)).await,
             MetaPool::Pg(p) => sqlx::query(
                 "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod)::text, \
                  CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END, \
@@ -1252,6 +1355,11 @@ impl MetaPool {
     /// system schemas, up to a limit that keeps huge databases responsive.
     pub async fn catalog(&self) -> Result<Vec<CatalogTable>> {
         let rows: Vec<[Option<String>; 4]> = match self {
+            #[cfg(feature = "dynamodb")]
+            MetaPool::Dyn(m) => {
+                let server = m.server().await?;
+                return Box::pin(server.catalog(crate::profile::DYNAMODB_SCHEMA)).await;
+            }
             MetaPool::Pg(p) => sqlx::query(
                 "SELECT n.nspname::text, c.relname::text, c.relkind::text, a.attname::text \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -1382,6 +1490,8 @@ impl MetaPool {
             MetaPool::Ch(_) => {}
             #[cfg(feature = "duckdb")]
             MetaPool::Duck(_) => {}
+            #[cfg(feature = "dynamodb")]
+            MetaPool::Dyn(_) => {}
         }
     }
 }

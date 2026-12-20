@@ -26,23 +26,26 @@ pub enum Driver {
     ClickHouse,
     #[serde(rename = "duckdb")]
     DuckDb,
+    #[serde(rename = "dynamodb")]
+    DynamoDb,
 }
 
 impl Driver {
-    pub const ALL: [Driver; 6] = [
+    pub const ALL: [Driver; 7] = [
         Driver::Postgres,
         Driver::Mysql,
         Driver::Sqlite,
         Driver::SqlServer,
         Driver::ClickHouse,
         Driver::DuckDb,
+        Driver::DynamoDb,
     ];
 
     pub fn default_port(self) -> u16 {
         match self {
             Self::Postgres => 5432,
             Self::Mysql => 3306,
-            Self::Sqlite | Self::DuckDb => 0,
+            Self::Sqlite | Self::DuckDb | Self::DynamoDb => 0,
             Self::SqlServer => 1433,
             // The HTTP interface (8443 with TLS).
             Self::ClickHouse => 8123,
@@ -57,7 +60,23 @@ impl Driver {
             Self::SqlServer => "SQL Server",
             Self::ClickHouse => "ClickHouse",
             Self::DuckDb => "DuckDB",
+            Self::DynamoDb => "DynamoDB",
         }
+    }
+
+    /// An AWS service, reached through the AWS SDK rather than a host and port.
+    pub fn is_aws(self) -> bool {
+        self == Self::DynamoDb
+    }
+
+    /// Why `what` is refused for a driver that isn't relational.
+    pub fn unsupported(self, what: &str) -> String {
+        format!("DataDrop doesn't support {what} for {}", self.label())
+    }
+
+    /// Tables with a fixed schema.
+    pub fn is_relational(self) -> bool {
+        self != Self::DynamoDb
     }
 
     /// A database file rather than a server.
@@ -93,9 +112,10 @@ impl std::str::FromStr for Driver {
             "sqlserver" | "mssql" => Ok(Self::SqlServer),
             "clickhouse" | "ch" => Ok(Self::ClickHouse),
             "duckdb" | "duck" => Ok(Self::DuckDb),
+            "dynamodb" | "dynamo" | "ddb" => Ok(Self::DynamoDb),
             _ => Err(format!(
-                "unknown driver '{s}' (use postgres, mysql, sqlite, sqlserver, clickhouse or \
-                 duckdb)"
+                "unknown driver '{s}' (use postgres, mysql, sqlite, sqlserver, clickhouse, \
+                 duckdb or dynamodb)"
             )),
         }
     }
@@ -110,6 +130,7 @@ impl std::fmt::Display for Driver {
             Self::SqlServer => "sqlserver",
             Self::ClickHouse => "clickhouse",
             Self::DuckDb => "duckdb",
+            Self::DynamoDb => "dynamodb",
         })
     }
 }
@@ -200,6 +221,25 @@ impl SshTunnel {
     }
 }
 
+/// The one "schema" a DynamoDB connection lists its tables under.
+pub const DYNAMODB_SCHEMA: &str = "tables";
+
+/// Which AWS account and region. Credentials come from the SDK's chain, not here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AwsTarget {
+    /// A profile in `~/.aws/config` or `~/.aws/credentials`; empty for `AWS_PROFILE`,
+    /// else `default`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
+    /// Empty for the profile's or the environment's region.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    /// Another endpoint, such as DynamoDB Local's `http://localhost:8000`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+}
+
 /// How to reach one database.
 ///
 /// Either fill in the fields, or give a connection `url`. With a URL, its host, port
@@ -231,6 +271,9 @@ pub struct Profile {
     /// Connect through an SSH server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshTunnel>,
+    /// DynamoDB: the AWS profile, region and endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aws: Option<AwsTarget>,
     /// Where the passwords (and any key passphrase) are kept.
     #[serde(skip_serializing_if = "PasswordStorage::is_file")]
     pub passwords: PasswordStorage,
@@ -308,6 +351,21 @@ impl Profile {
     /// `user@host:port/database` (the URL's, if there is one), never with a password;
     /// for SQLite, the file.
     pub fn target(&self) -> String {
+        if self.driver.is_aws() {
+            let aws = self.aws.clone().unwrap_or_default();
+            let mut s = if aws.profile.is_empty() {
+                "AWS_PROFILE or default".to_owned()
+            } else {
+                aws.profile
+            };
+            if !aws.region.is_empty() {
+                s = format!("{s} in {}", aws.region);
+            }
+            if !aws.endpoint.is_empty() {
+                s = format!("{s} at {}", aws.endpoint);
+            }
+            return s;
+        }
         if self.driver.is_file() {
             return match &self.url {
                 Some(u) => u.clone(),
@@ -347,6 +405,7 @@ impl Profile {
         match self.driver {
             Driver::Postgres => Some("public".into()),
             Driver::Sqlite | Driver::DuckDb => Some("main".into()),
+            Driver::DynamoDb => Some(DYNAMODB_SCHEMA.into()),
             Driver::SqlServer => Some("dbo".into()),
             Driver::ClickHouse => {
                 let db = match self.url.as_deref().and_then(|u| url::Url::parse(u).ok()) {
@@ -421,6 +480,45 @@ impl Profile {
             return Err(CoreError::InvalidProfile(
                 "choose the SQLite database file".into(),
             ));
+        }
+        if self.aws.is_some() && !self.driver.is_aws() {
+            return Err(CoreError::InvalidProfile(
+                "only DynamoDB profiles name an AWS profile or region".into(),
+            ));
+        }
+        if self.driver.is_aws() {
+            let password = self.password.as_deref().is_some_and(|p| !p.is_empty());
+            if !self.host.is_empty()
+                || self.port.is_some()
+                || !self.user.is_empty()
+                || !self.database.is_empty()
+                || password
+            {
+                return Err(CoreError::InvalidProfile(
+                    "DynamoDB is reached with an AWS profile and region, not a host, port, \
+                     user, database or password"
+                        .into(),
+                ));
+            }
+            if self.ssh.is_some() || self.url.is_some() {
+                return Err(CoreError::InvalidProfile(
+                    "DynamoDB is reached with an AWS profile and region, not a URL or an SSH \
+                     tunnel"
+                        .into(),
+                ));
+            }
+            if let Some(aws) = &self.aws
+                && !aws.endpoint.is_empty()
+            {
+                let url = url::Url::parse(&aws.endpoint).map_err(|e| {
+                    CoreError::InvalidProfile(format!("the endpoint URL isn't valid: {e}"))
+                })?;
+                if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+                    return Err(CoreError::InvalidProfile(
+                        "the endpoint must start with http:// or https:// and name a host".into(),
+                    ));
+                }
+            }
         }
         if let Some(ssh) = &self.ssh {
             if self.driver.is_file() {
@@ -904,6 +1002,78 @@ mod tests {
         assert!(!m.url.as_deref().unwrap().contains("hunter2"));
         assert!(pg("x").masked().password.as_deref() == Some(MASK));
         assert_eq!(Profile::default().target(), "localhost:5432");
+    }
+
+    #[test]
+    fn dynamodb_profiles() {
+        let mut p = Profile {
+            name: "aws".into(),
+            driver: Driver::DynamoDb,
+            aws: Some(AwsTarget {
+                profile: "work".into(),
+                region: "eu-west-2".into(),
+                endpoint: String::new(),
+            }),
+            ..Profile::default()
+        };
+        p.validate().unwrap();
+        assert_eq!(p.target(), "work in eu-west-2");
+        assert_eq!(p.default_schema().as_deref(), Some(DYNAMODB_SCHEMA));
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(
+            json.contains(r#""aws":{"profile":"work","region":"eu-west-2"}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Profile>(&json).unwrap(), p);
+
+        p.aws = Some(AwsTarget {
+            endpoint: "http://localhost:8000".into(),
+            ..AwsTarget::default()
+        });
+        assert_eq!(
+            p.target(),
+            "AWS_PROFILE or default at http://localhost:8000"
+        );
+        p.aws.as_mut().unwrap().endpoint = "not a url".into();
+        let refusal = |p: &Profile| p.validate().unwrap_err().to_string();
+        assert!(refusal(&p).contains("endpoint URL isn't valid"));
+        p.aws.as_mut().unwrap().endpoint = "http://".into();
+        assert!(refusal(&p).contains("empty host"));
+        for endpoint in ["localhost:8000", "ftp://localhost:8000"] {
+            p.aws.as_mut().unwrap().endpoint = endpoint.into();
+            assert!(
+                refusal(&p).contains("http:// or https://"),
+                "{endpoint}: {}",
+                refusal(&p)
+            );
+        }
+        p.aws.as_mut().unwrap().endpoint = String::new();
+        for field in ["host", "user", "database"] {
+            let mut q = p.clone();
+            match field {
+                "host" => q.host = "db.example.com".into(),
+                "user" => q.user = "me".into(),
+                _ => q.database = "shop".into(),
+            }
+            assert_eq!(
+                refusal(&q),
+                "DynamoDB is reached with an AWS profile and region, not a host, port, user, \
+                 database or password",
+                "{field}"
+            );
+        }
+        let mut pg = pg("x");
+        pg.aws = Some(AwsTarget::default());
+        assert_eq!(
+            refusal(&pg),
+            "only DynamoDB profiles name an AWS profile or region"
+        );
+        p.aws = None;
+        p.url = Some("postgres://h/db".into());
+        assert!(refusal(&p).contains("not a URL or an SSH tunnel"));
+        p.url = None;
+        p.ssh = Some(SshTunnel::default());
+        assert!(refusal(&p).contains("not a URL or an SSH tunnel"));
     }
 
     #[test]

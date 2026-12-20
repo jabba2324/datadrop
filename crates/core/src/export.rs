@@ -15,7 +15,8 @@ pub enum ExportFormat {
     /// Tab-separated; tabs and line breaks inside values become spaces.
     Tsv,
     /// An array of objects, one per row, keyed by column name. NULL is null; every
-    /// other value is a string (the database's text for it).
+    /// other value is a string (the database's text for it), except DynamoDB's, which
+    /// keep their JSON types.
     Json,
 }
 
@@ -29,6 +30,13 @@ impl ExportFormat {
             _ => None,
         }
     }
+}
+
+/// A value from a database whose values have JSON types (DynamoDB).
+pub struct Typed {
+    /// As a text export writes it; `None` is NULL.
+    pub text: Option<String>,
+    pub json: String,
 }
 
 pub struct ExportWriter<W: Write> {
@@ -86,6 +94,29 @@ impl<W: Write> ExportWriter<W> {
                 serde_json::to_writer(&mut self.out, &obj)?;
             }
         }
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// A row of typed values: their JSON in a JSON export, their text otherwise.
+    pub fn typed_row(&mut self, values: &[Typed]) -> io::Result<()> {
+        if self.format != ExportFormat::Json {
+            let text: Vec<Option<String>> = values.iter().map(|v| v.text.clone()).collect();
+            return self.row(&text);
+        }
+        if self.rows > 0 {
+            self.out.write_all(b",")?;
+        }
+        self.out.write_all(b"\n  {")?;
+        for (i, (key, v)) in self.keys.iter().zip(values).enumerate() {
+            if i > 0 {
+                self.out.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut self.out, key)?;
+            self.out.write_all(b":")?;
+            self.out.write_all(v.json.as_bytes())?;
+        }
+        self.out.write_all(b"}")?;
         self.rows += 1;
         Ok(())
     }
@@ -217,6 +248,38 @@ mod tests {
         let mut out = vec![];
         write_all(&mut out, ExportFormat::Json, &["a"], &[]).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "[]\n");
+    }
+
+    #[test]
+    fn typed_values_keep_their_json() {
+        let typed = |text: Option<&str>, json: &str| Typed {
+            text: text.map(str::to_owned),
+            json: json.to_owned(),
+        };
+        let row = [
+            typed(Some("12345678901234567890.5"), "12345678901234567890.5"),
+            typed(Some(r#"{"a":[1,true]}"#), r#"{"a":[1,true]}"#),
+            typed(None, "null"),
+        ];
+        let mut out = vec![];
+        let mut w = ExportWriter::new(&mut out, ExportFormat::Json);
+        w.columns(&["n", "doc", "n"]).unwrap();
+        w.typed_row(&row).unwrap();
+        assert_eq!(w.finish().unwrap(), 1);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[\n  {\"n\":12345678901234567890.5,\"doc\":{\"a\":[1,true]},\"n_2\":null}\n]\n"
+        );
+
+        let mut out = vec![];
+        let mut w = ExportWriter::new(&mut out, ExportFormat::Csv);
+        w.columns(&["n", "doc", "n"]).unwrap();
+        w.typed_row(&row).unwrap();
+        w.finish().unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "n,doc,n\n12345678901234567890.5,\"{\"\"a\"\":[1,true]}\",\n"
+        );
     }
 
     #[test]

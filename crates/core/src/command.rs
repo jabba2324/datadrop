@@ -226,6 +226,27 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// For a command only SQL databases support: the profiles it uses, and what a
+    /// refusal calls it.
+    pub fn relational_only(&self) -> Option<(Vec<&str>, &'static str)> {
+        Some(match self {
+            Command::Ddl { profile, .. } => (vec![profile], "DDL"),
+            Command::SchemaDiff {
+                source_profile,
+                target_profile,
+                ..
+            } => (vec![source_profile, target_profile], "schema diffs"),
+            Command::AlterTable { profile, .. } => (vec![profile], "the table editor"),
+            Command::Import { profile, .. } => (vec![profile], "import"),
+            Command::Explain { profile, .. } => (vec![profile], "query plans"),
+            Command::ApplyEdits { profile, .. } => (vec![profile], "editing in the grid"),
+            Command::Transaction { profile, .. } => (vec![profile], "transactions"),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransactionAction {
