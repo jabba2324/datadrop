@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 
+use datadrop_core::command::Scan;
 use datadrop_core::{AwsTarget, Client, Command, ConfigDir, Driver, Output, Profile};
 
 const DESCRIBED: &str = r#"{"Table":{"TableName":"t","ItemCount":1,
@@ -101,7 +102,7 @@ async fn refused_calls_are_said_not_hidden() {
     }
 
     // No DescribeTable: results come without the keys first, saying why, and
-    // completion has the table without its columns.
+    // completion has the table without its columns. With no WHERE, it still scans.
     let c = client_for(dir.path(), "no-describe", fake_dynamodb(&["DescribeTable"])).await;
     let Output::Query(q) = c
         .execute(Command::Query {
@@ -130,11 +131,39 @@ async fn refused_calls_are_said_not_hidden() {
         .collect();
     assert_eq!(
         said,
-        [(
-            "WARNING",
-            "t's keys couldn't be looked up, so they aren't listed first: \
-             AccessDeniedException: no DescribeTable"
-        )]
+        [
+            (
+                "WARNING",
+                "t's keys couldn't be looked up, so they aren't listed first: \
+                 AccessDeniedException: no DescribeTable"
+            ),
+            (
+                "WARNING",
+                "Scans t: DynamoDB can read every item to find the results. Set its \
+                 partition key with = or IN in the WHERE to read only that key's items."
+            )
+        ]
+    );
+    // Whether a query scans can't be told without the keys, and that's said.
+    let Output::Scans { scans } = c
+        .execute(Command::Scans {
+            profile: "t".into(),
+            sql: "SELECT * FROM t WHERE x = 1".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        scans,
+        [Scan {
+            statement: 0,
+            table: "t".into(),
+            index: None,
+            partition_key: None,
+            unknown: Some("AccessDeniedException: no DescribeTable".into()),
+        }]
     );
     let Output::Catalog(catalog) = c
         .execute(Command::Catalog {

@@ -238,6 +238,9 @@ pub struct AwsTarget {
     /// Another endpoint, such as DynamoDB Local's `http://localhost:8000`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub endpoint: String,
+    /// Don't warn about a `SELECT` that scans its table.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_scan_warning: bool,
 }
 
 /// How to reach one database.
@@ -1012,7 +1015,7 @@ mod tests {
             aws: Some(AwsTarget {
                 profile: "work".into(),
                 region: "eu-west-2".into(),
-                endpoint: String::new(),
+                ..AwsTarget::default()
             }),
             ..Profile::default()
         };

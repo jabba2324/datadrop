@@ -84,6 +84,37 @@ fn the_aws_flags_are_saved_and_kept() {
 }
 
 #[test]
+fn the_scan_warning_can_be_turned_off_and_on() {
+    let home = tempfile::tempdir().unwrap();
+    let aws = |home: &std::path::Path| {
+        let shown = datadrop(home, &["--json", "profile", "show", "orders"]);
+        let v: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+        v["profile"]["aws"].clone()
+    };
+    let add = [
+        "profile",
+        "add",
+        "orders",
+        "--driver",
+        "dynamodb",
+        "--region",
+        "eu-west-2",
+        "--warn-scans",
+        "false",
+        "--passwords",
+        "file",
+    ];
+    assert!(datadrop(home.path(), &add).status.success());
+    assert_eq!(
+        aws(home.path()),
+        serde_json::json!({"region": "eu-west-2", "skip_scan_warning": true})
+    );
+    let edit = ["profile", "edit", "orders", "--warn-scans", "true"];
+    assert!(datadrop(home.path(), &edit).status.success());
+    assert_eq!(aws(home.path()), serde_json::json!({"region": "eu-west-2"}));
+}
+
+#[test]
 fn a_profile_moves_into_and_out_of_dynamodb() {
     let home = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {

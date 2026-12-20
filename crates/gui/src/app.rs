@@ -16,7 +16,7 @@ use crate::backend::{Backend, Task, poll};
 use crate::browser::{Browser, BrowserAction};
 use crate::diagram_view::DiagramView;
 use crate::diff_dialog::{DiffDialog, DiffDone};
-use crate::editor::{self, Document, Find, ResultView};
+use crate::editor::{self, Document, Find, ResultView, ScanCheck};
 use crate::grid_edit::{Editability, Review};
 use crate::history_view::{HistoryAction, HistoryView};
 use crate::import_dialog::{ImportDialog, ImportDone};
@@ -39,6 +39,12 @@ pub enum ConfirmKind {
     DiscardEdits(u64, AfterDiscard),
     /// Closing a tab with a transaction open.
     OpenTransaction(u64),
+    /// Running a DynamoDB query in the tab that scans a table.
+    Scan {
+        doc: u64,
+        profile: String,
+        sql: String,
+    },
 }
 
 pub enum AfterDiscard {
@@ -748,7 +754,7 @@ impl App {
         let i = self.active;
         let dialect = self.dialect_of(self.docs[i].profile.as_deref());
         let doc = &self.docs[i];
-        if doc.running.is_some() {
+        if doc.running.is_some() || doc.scan_check.is_some() {
             return None;
         }
         let Some(profile) = doc.profile.clone() else {
@@ -815,7 +821,108 @@ impl App {
         self.run_sql(self.active, then, profile, sql);
     }
 
+    /// Run or explain `sql` in tab `i`. A DynamoDB query is first checked for scans.
     fn run_sql(&mut self, i: usize, then: Then, profile: String, sql: String) {
+        if matches!(then, Then::Run) && self.driver_of(Some(&profile)).is_aws() {
+            let doc = &mut self.docs[i];
+            doc.running = Some(self.backend.run(Command::Scans {
+                profile: profile.clone(),
+                sql: sql.clone(),
+            }));
+            doc.run_started = Some(Instant::now());
+            doc.view = ResultView::Results;
+            doc.scan_check = Some(ScanCheck {
+                profile,
+                sql,
+                scans: None,
+            });
+            return;
+        }
+        self.run_now(i, then, profile, sql);
+    }
+
+    /// The scan checks that are done: ask about the scans, one tab at a time, else
+    /// run. A stopped check runs nothing.
+    fn poll_scan_checks(&mut self) {
+        for i in 0..self.docs.len() {
+            let doc = &mut self.docs[i];
+            if doc.scan_check.as_ref().is_none_or(|c| c.scans.is_some()) {
+                continue;
+            }
+            let stopped = doc.running.as_ref().is_some_and(|t| t.is_cancelling());
+            let Some(r) = poll(&mut doc.running) else {
+                continue;
+            };
+            match r {
+                _ if stopped => doc.scan_check = None,
+                Ok(Output::Scans { scans }) if !scans.is_empty() => {
+                    doc.scan_check.as_mut().expect("checked above").scans = Some(scans);
+                }
+                // A check that failed says nothing; the run says what's wrong.
+                _ => {
+                    let ScanCheck { profile, sql, .. } =
+                        doc.scan_check.take().expect("checked above");
+                    self.run_now(i, Then::Run, profile, sql);
+                }
+            }
+        }
+        if self.confirm.is_some() {
+            return;
+        }
+        let Some(doc) = self
+            .docs
+            .iter_mut()
+            .find(|d| d.scan_check.as_ref().is_some_and(|c| c.scans.is_some()))
+        else {
+            return;
+        };
+        let ScanCheck {
+            profile,
+            sql,
+            scans,
+        } = doc.scan_check.take().expect("found above");
+        let scans = scans.expect("found above");
+        let (known, unknown): (Vec<_>, Vec<_>) = scans.iter().partition(|s| s.unknown.is_none());
+        let mut text = vec![];
+        if !known.is_empty() {
+            let sources: Vec<String> = known.iter().map(|s| s.source()).collect();
+            text.push(format!(
+                "The WHERE doesn't set the partition key, so DynamoDB can read every item \
+                 of {} to find the results, using read capacity for each.",
+                sources.join(" and ")
+            ));
+        }
+        text.extend(unknown.iter().map(|s| format!("{}.", s.warning())));
+        self.confirm = Some(Confirm {
+            kind: ConfirmKind::Scan {
+                doc: doc.id,
+                profile,
+                sql,
+            },
+            title: if known.is_empty() {
+                "Run without the scan check?"
+            } else {
+                "Scan the whole table?"
+            }
+            .into(),
+            text: text.join("\n\n"),
+        });
+    }
+
+    /// Turn off the scan warning in `profile`.
+    fn stop_scan_warnings(&mut self, profile: &str) {
+        let store = self.backend.client.store();
+        let saved = store.get(profile).and_then(|mut p| {
+            p.aws.get_or_insert_with(Default::default).skip_scan_warning = true;
+            store.save(&p, Some(profile), true)
+        });
+        if let Err(e) = saved {
+            self.toasts
+                .error(format!("Couldn't turn off the scan warning: {e}"));
+        }
+    }
+
+    fn run_now(&mut self, i: usize, then: Then, profile: String, sql: String) {
         let doc = &mut self.docs[i];
         doc.ran = Some((doc.run_from, sql.clone()));
         doc.error_mark = None;
@@ -1077,9 +1184,13 @@ impl App {
                 Err(e) => Editability::ReadOnly(e.to_string()),
             };
         }
+        self.poll_scan_checks();
         let mut changed_schema = vec![];
         let mut untrusted = None;
         for doc in &mut self.docs {
+            if doc.scan_check.is_some() {
+                continue;
+            }
             let Some(r) = poll(&mut doc.running) else {
                 continue;
             };
@@ -1757,6 +1868,16 @@ impl App {
                     .on_disabled_hover_text("Commit or roll back the transaction first");
             });
             if self.docs[i].profile != current {
+                let doc = &mut self.docs[i];
+                match &doc.scan_check {
+                    Some(c) if c.scans.is_some() => doc.scan_check = None,
+                    Some(_) => {
+                        if let Some(t) = &doc.running {
+                            t.cancel();
+                        }
+                    }
+                    None => {}
+                }
                 // A different connection: the old session isn't needed.
                 self.backend.fire(Command::SessionClose {
                     session: self.docs[i].session(),
@@ -2788,6 +2909,14 @@ impl App {
                                 choice = Some("delete");
                             }
                         }
+                        ConfirmKind::Scan { .. } => {
+                            if ui.add(kit::primary(ui, "Run anyway")).clicked() {
+                                choice = Some("run");
+                            }
+                            if ui.button("Run and stop warning").clicked() {
+                                choice = Some("quiet");
+                            }
+                        }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         if ui.add(kit::ghost(ui, "Cancel")).clicked() {
@@ -2848,6 +2977,14 @@ impl App {
             }
             (ConfirmKind::DeleteProfile(name), "delete") => {
                 self.delete_task = Some(self.backend.run(Command::ProfileRemove { name }));
+            }
+            (ConfirmKind::Scan { doc, profile, sql }, "run" | "quiet") => {
+                if choice == "quiet" {
+                    self.stop_scan_warnings(&profile);
+                }
+                if let Some(i) = self.docs.iter().position(|d| d.id == doc) {
+                    self.run_now(i, Then::Run, profile, sql);
+                }
             }
             _ => {}
         }

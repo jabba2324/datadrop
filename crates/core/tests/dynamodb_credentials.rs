@@ -104,6 +104,7 @@ async fn a_named_aws_profile_wins_over_the_environment() {
                         profile: profile.into(),
                         region: region.into(),
                         endpoint: endpoint.clone(),
+                        ..AwsTarget::default()
                     }),
                     ..Profile::default()
                 },
@@ -146,6 +147,7 @@ async fn a_named_aws_profile_wins_over_the_environment() {
                     profile: "work".into(),
                     region: String::new(),
                     endpoint: endpoint.clone(),
+                    ..AwsTarget::default()
                 }),
                 ..Profile::default()
             },

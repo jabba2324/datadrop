@@ -47,6 +47,14 @@ pub enum LogOutcome {
     Cancelled,
 }
 
+/// A DynamoDB query waiting on whether it scans: `running` is the check until
+/// `scans` has the answer, which waits for any other dialog to close.
+pub struct ScanCheck {
+    pub profile: String,
+    pub sql: String,
+    pub scans: Option<Vec<datadrop_core::command::Scan>>,
+}
+
 /// One editor tab.
 pub struct Document {
     /// Unique for the app's lifetime: the tab's widget ids and its database session.
@@ -62,6 +70,8 @@ pub struct Document {
     /// Which result set is shown when a script returned several.
     pub shown_result: usize,
     pub running: Option<Task>,
+    /// Checking whether a DynamoDB query scans, before running it.
+    pub scan_check: Option<ScanCheck>,
     /// Editing the shown result.
     pub grid: crate::grid_edit::GridEdit,
     /// The results filtered or sorted by the server.
@@ -130,6 +140,7 @@ impl Document {
             output: None,
             shown_result: 0,
             running: None,
+            scan_check: None,
             grid: Default::default(),
             filter: None,
             param_values: Default::default(),

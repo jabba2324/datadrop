@@ -17,6 +17,7 @@ datadrop profile add lake --driver duckdb --database ./lake.duckdb --create-if-m
 # DynamoDB: credentials come from the AWS profile (SSO included) or the environment
 datadrop profile add orders --driver dynamodb --aws-profile work --region eu-west-2
 datadrop profile add local-ddb --driver dynamodb --region us-east-1 --endpoint http://localhost:8000
+datadrop profile edit orders --warn-scans false   # no warning before a query scans a table
 datadrop profile list
 datadrop profile test shop
 
